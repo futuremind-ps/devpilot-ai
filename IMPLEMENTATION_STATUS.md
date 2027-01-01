@@ -158,3 +158,22 @@ pgvector+Redis integration job) and deploy-staging.yml differ from
 GitHub and were rejected 403 (connector lacks workflows permission) —
 pending owner/browser upload. Dependabot opened 12 PRs after push;
 none merged.
+
+## Phase 10 workflows + CI run #25 (2027-01-01)
+Phase 10 ci.yml + deploy-staging.yml uploaded via browser (`5ce3368`).
+Run #21: 7/9 green; Container failed at `docker compose config`
+(missing .env.production for env_file) and Integration Phase 10
+failed in env-conditional tests (in-memory suites inherited CI
+DATABASE_URL). Fixes (`1337ba0`): prod env_file `required: false`
+(required secrets still fail fast via `${VAR:?}`) and in-memory
+phase10 suites delete DATABASE_URL/REDIS_URL. Run #25
+(https://github.com/futuremind-ps/devpilot-ai/actions/runs/53134267749)
+green 9/9 (+ manual A11y skipped): Secret, Lint, Build&test 22+24,
+Mobile, SAST, Integration, Container/Trivy, and Integration Phase 10
+(pgvector+Redis): real pgvector extension + vector round-trip and
+Redis SET/GET/DEL round-trip against service containers, migrations
+from scratch, phase10 env tests pass. NOTE: the conditional pgvector
+Prisma test still skips because PHASE10_PGVECTOR_URL is not set in the
+uploaded workflow; local ci.yml now sets it — pending browser upload
+(connector lacks workflows permission). Audit classifications for
+pgvector/Redis therefore unchanged until that test runs in CI.

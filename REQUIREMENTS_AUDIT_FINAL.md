@@ -77,3 +77,13 @@ CI evidence (2027-01-01): run #19 green 8/8 on the Phase 9 workflow
 job in the Phase 10 ci.yml has not run (workflow upload pending), so
 pgvector/Redis requirement classifications are unchanged pending that
 run.
+
+## CI update 2027-01-01 (run #25)
+Integration Phase 10 (pgvector + Redis) job is green in CI run #25
+(https://github.com/futuremind-ps/devpilot-ai/actions/runs/53134267749)
+against real service containers: pgvector extension + nearest-neighbour
+round-trip, Redis SET/GET/DEL round-trip, migrations from scratch,
+phase10 env-conditional tests pass. The conditional pgvector Prisma
+test still skips (PHASE10_PGVECTOR_URL unset in uploaded workflow;
+local ci.yml fix pending browser upload), so pgvector/Redis
+classifications remain Not Verified until it executes in CI.
