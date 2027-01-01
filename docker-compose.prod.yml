@@ -1,0 +1,223 @@
+# DevPilot AI — PRODUCTION-LIKE single-host stack (template).
+#
+# ⚠️ Nothing is deployed. This file is the reviewed starting point for
+# when the owner approves a deployment; it is not a deployment by
+# itself, and it has NOT been run locally (no Docker in the dev
+# environment). Read infrastructure/README.md before first use —
+# especially: required environment variables, TLS bootstrap, running
+# Prisma migrations (not automatic), and backup/restore.
+#
+# Usage (on the target host, after creating .env.production):
+#   docker compose -f docker-compose.prod.yml --env-file .env.production up -d --build
+#
+# Secrets: supplied only via .env.production on the host (never
+# committed, never baked into images). Required values use
+# ${VAR:?error} so compose refuses to start with a missing secret
+# instead of silently using a default. There are no default passwords
+# anywhere in this file.
+
+name: devpilot-ai-prod
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  # ------------------------------------------------------------------
+  postgres:
+    # pgvector-enabled Postgres, same major as local dev compose.
+    # Pin and upgrade deliberately (major upgrades need a dump/restore
+    # or pg_upgrade plan — never just bump this tag on live data).
+    # Note: the schema does not use the vector extension yet
+    # (embeddings are Json); the image keeps the option open.
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB in .env.production}
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER in .env.production}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env.production}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    # No published ports: the database is reachable only from the
+    # internal backend network (api + operator exec sessions).
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  # ------------------------------------------------------------------
+  redis:
+    # Planned cache/queue backend. The API does not use Redis yet;
+    # REDIS_URL is wired now so enabling it later is a code change,
+    # not an infrastructure change. Password-protected, internal only.
+    image: redis:7-alpine
+    restart: unless-stopped
+    logging: *default-logging
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --requirepass
+      - ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env.production}
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env.production}
+    volumes:
+      - redis_data:/data
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$${REDIS_PASSWORD}\" --no-auth-warning ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # ------------------------------------------------------------------
+  api:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    image: devpilot-api:latest
+    restart: unless-stopped
+    logging: *default-logging
+    # Optional integration keys (GitHub/GitLab/Stripe/AI base URLs...)
+    # come from the host env file; required values are re-declared
+    # below with :? so a missing secret fails fast at `compose up`.
+    env_file:
+      - .env.production
+    environment:
+      NODE_ENV: production
+      API_PORT: "4000"
+      # Built from the same values postgres uses, so they cannot drift.
+      # POSTGRES_PASSWORD must therefore be URL-safe (letters, digits,
+      # - _ . ~) or percent-encoded here by hand.
+      DATABASE_URL: postgresql://${POSTGRES_USER:?set POSTGRES_USER}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:?set POSTGRES_DB}?schema=public
+      REDIS_URL: redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD}@redis:6379
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env.production (openssl rand -hex 32)}
+      # 64 hex chars (openssl rand -hex 32). Required in production so
+      # per-workspace AI provider keys can be encrypted at rest;
+      # losing/rotating it makes stored provider keys undecryptable.
+      AI_ENCRYPTION_KEY: ${AI_ENCRYPTION_KEY:?set AI_ENCRYPTION_KEY in .env.production (openssl rand -hex 32)}
+      # Public web origin, e.g. https://devpilot.example.com
+      CORS_ORIGINS: ${CORS_ORIGINS:?set CORS_ORIGINS in .env.production}
+      APP_BASE_URL: ${APP_BASE_URL:?set APP_BASE_URL in .env.production}
+      # Never allow monitors to reach private addresses in production.
+      MONITOR_ALLOW_PRIVATE: "0"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    # No published ports: public traffic arrives via nginx only.
+    # backend = database/redis; frontend = egress for AI providers,
+    # GitHub/GitLab, Stripe, OSV, monitor checks.
+    networks:
+      - backend
+      - frontend
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4000/api/v1/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  # ------------------------------------------------------------------
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+      args:
+        # PUBLIC build-time value baked into the client bundle: the
+        # public origin browsers use for the API (same origin as the
+        # site behind nginx, e.g. https://devpilot.example.com).
+        # Changing it requires rebuilding the web image.
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:?set NEXT_PUBLIC_API_URL in .env.production}
+    image: devpilot-web:latest
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      HOSTNAME: 0.0.0.0
+    depends_on:
+      api:
+        condition: service_healthy
+    # No published ports: public traffic arrives via nginx only.
+    networks:
+      - frontend
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  # ------------------------------------------------------------------
+  nginx:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    logging: *default-logging
+    depends_on:
+      - web
+      - api
+    # The ONLY published ports in the stack.
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./infrastructure/nginx/devpilot.conf:/etc/nginx/conf.d/default.conf:ro
+      # Let's Encrypt certificates + ACME webroot, managed by the
+      # certbot profile below (or an external certbot on the host —
+      # then replace these named volumes with bind mounts).
+      - certbot_etc:/etc/letsencrypt:ro
+      - certbot_www:/var/www/certbot:ro
+    networks:
+      - frontend
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      # Plain HTTP on 80 redirects (301) once running; wget ships in
+      # the alpine image. -S prints headers; any HTTP response = up.
+      test: ["CMD-SHELL", "wget -q -S -O /dev/null http://127.0.0.1/ 2>&1 | grep -q 'HTTP/'"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  # ------------------------------------------------------------------
+  # Certificate issuance/renewal, run on demand only (profile).
+  # First issuance and renewal commands: infrastructure/README.md.
+  certbot:
+    image: certbot/certbot:latest
+    profiles: ["certbot"]
+    volumes:
+      - certbot_etc:/etc/letsencrypt
+      - certbot_www:/var/www/certbot
+    networks:
+      - frontend
+
+networks:
+  frontend:
+    driver: bridge
+  backend:
+    driver: bridge
+    # Internal: no route to the internet. Postgres/Redis live here;
+    # only the API bridges backend <-> frontend.
+    internal: true
+
+volumes:
+  postgres_data:
+  redis_data:
+  certbot_etc:
+  certbot_www:
