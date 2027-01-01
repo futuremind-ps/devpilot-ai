@@ -167,6 +167,8 @@ before(async () => {
   delete process.env.GITHUB_APP_ALLOWED_INSTALLATION_IDS;
   delete process.env.GITHUB_APP_REQUIRE_USER_TOKEN;
 
+  delete process.env.DATABASE_URL; // in-memory suite; pgvector test uses PHASE10_PGVECTOR_URL
+  delete process.env.REDIS_URL;
   const { createApp } = await import('../dist/create-app.js');
   app = await createApp();
   await app.listen(0);

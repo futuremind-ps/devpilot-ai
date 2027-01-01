@@ -183,7 +183,11 @@ services:
     # come from the host env file; required values are re-declared
     # below with :? so a missing secret fails fast at `compose up`.
     env_file:
-      - .env.production
+      # Optional file: required values below use ${VAR:?error}, so a
+      # missing secret still fails fast; CI validates compose config
+      # without a real .env.production present.
+      - path: .env.production
+        required: false
     environment:
       NODE_ENV: production
       API_PORT: "4000"
@@ -257,7 +261,11 @@ services:
         max-size: "10m"
         max-file: "3"
     env_file:
-      - .env.production
+      # Optional file: required values below use ${VAR:?error}, so a
+      # missing secret still fails fast; CI validates compose config
+      # without a real .env.production present.
+      - path: .env.production
+        required: false
     environment:
       NODE_ENV: production
       DATABASE_URL: postgresql://${POSTGRES_USER:?set POSTGRES_USER}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:?set POSTGRES_DB}?schema=public

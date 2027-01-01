@@ -12,6 +12,8 @@ import { webAuthnConfig } from '../dist/passkeys.js';
 // NOT a real browser/device passkey ceremony (see docs/phase10-passkeys.md).
 process.env.WEBAUTHN_RP_ID = 'localhost';
 process.env.WEBAUTHN_ORIGIN = 'http://localhost:3000';
+delete process.env.DATABASE_URL; // in-memory suite; CI job sets it for service probes
+delete process.env.REDIS_URL;
 delete process.env.EMAIL_PROVIDER;
 delete process.env.SMTP_HOST;
 

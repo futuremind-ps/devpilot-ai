@@ -30,6 +30,7 @@ before(async () => {
   process.env.PLATFORM_ADMIN_EMAILS = ADMIN_EMAIL;
   process.env.METRICS_TOKEN = 'w8-test-metrics-token';
   delete process.env.REDIS_URL;
+  delete process.env.DATABASE_URL; // in-memory suite; CI job sets it for service probes
   delete process.env.S3_BUCKET;
   delete process.env.MALWARE_SCANNER_URL;
   delete process.env.FILE_QUOTA_BYTES_PER_WORKSPACE;
