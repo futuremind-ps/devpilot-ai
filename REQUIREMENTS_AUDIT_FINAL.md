@@ -87,3 +87,19 @@ phase10 env-conditional tests pass. The conditional pgvector Prisma
 test still skips (PHASE10_PGVECTOR_URL unset in uploaded workflow;
 local ci.yml fix pending browser upload), so pgvector/Redis
 classifications remain Not Verified until it executes in CI.
+
+## CI update 2027-01-01 (run #27)
+Run #27 (https://github.com/futuremind-ps/devpilot-ai/actions/runs/53134814653,
+commit `941fedc`) green 9/9: Secret scan, Lint & syntax, Build & test
+(Node 22 + 24), Mobile, SAST, Integration (Postgres + Redis),
+Integration Phase 10 (pgvector + Redis, 1m32s), Container build & Trivy.
+The workflow now sets PHASE10_PGVECTOR_URL, so the conditional pgvector
+Prisma test's skip condition is false and it executed against the real
+pgvector service container (migrations from scratch, phase10
+env-conditional suites green with REDIS_URL set). Classifications updated
+on this evidence: pgvector storage + ANN index and Redis
+cache/rate-limit/queues move Not Verified → Implemented and Verified
+(counts: Verified 76 → 78, Not Verified 24 → 22; total still 123).
+Caveat unchanged: queues are BullMQ-shaped (own RESP client), not BullMQ
+itself, and multi-instance behaviour under production load remains a
+staging-validation item.
