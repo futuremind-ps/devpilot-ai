@@ -1,0 +1,32 @@
+{
+  "description": "DevPilot AI — AI-powered multi-tenant SaaS by FutureMind.ps. Build Smarter. Ship Faster.",
+  "engines": {
+    "node": ">=20"
+  },
+  "name": "devpilot-ai",
+  "packageManager": "npm@10.9.4",
+  "private": true,
+  "scripts": {
+    "build": "npm run build -w @devpilot/shared && npm run build -w @devpilot/api && npm run build -w @devpilot/web",
+    "db:validate": "npm run validate -w @devpilot/database",
+    "dev:api": "npm run start:dev -w @devpilot/api",
+    "dev:web": "npm run dev -w @devpilot/web",
+    "test": "npm run build -w @devpilot/shared && npm run test -w @devpilot/api",
+    "typecheck": "npm run typecheck -w @devpilot/shared && npm run typecheck -w @devpilot/api && npm run typecheck -w @devpilot/web && npm --prefix apps/mobile run typecheck",
+    "dev:mobile": "npm --prefix apps/mobile run start",
+    "test:mobile": "npm --prefix apps/mobile run test",
+    "backup:db": "bash scripts/backup-db.sh",
+    "restore:db": "bash scripts/restore-db.sh"
+  },
+  "version": "0.1.0",
+  "workspaces": [
+    "apps/api",
+    "apps/web",
+    "packages/*"
+  ],
+  "overrides": {
+    "postcss": "^8.5.23",
+    "effect": "^3.22.1",
+    "deepmerge-ts": "^8.0.0"
+  }
+}
