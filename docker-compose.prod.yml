@@ -87,7 +87,7 @@ services:
   redis:
     # Cache/queue backend (BullMQ in Phase 10). Password-protected,
     # internal only, AOF persistence on the named volume.
-    image: redis:7.4.11-alpine
+    image: redis:8.12.2-alpine
     restart: unless-stopped
     logging:
       driver: json-file
