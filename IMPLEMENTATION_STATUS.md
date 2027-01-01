@@ -129,3 +129,18 @@ remain unpushed (binary, snapshot route is text-only).
 Verdict unchanged: **Staging Ready / Integration Pending** — CI and
 Docker builds are now verified, but nothing is deployed and no live
 external integration has been verified with real credentials.
+
+## Phase 10 (2027-01-01, local only — not pushed)
+
+Engineering Complete — External Integration & Deployment Validation
+Pending. Controller split 13/238 routes; RLS lanes closed, strict prod
+defaults + DB-role boot guard (real-PG strict smoke 28/28); Passkeys
+real (501 removed) + data export; GitHub installation ownership; AI
+streaming/fallback/hybrid wired; pgvector migration (14 migrations,
+applied on PGlite+pgvector); Redis-shaped queues + worker; object
+storage + files API; metrics/observability; admin tickets/system;
+scanner execution; setup CLI; Docker/CI hardening + Dependabot.
+Coordinator-verified: npm test 193 pass + 8 skipped + 0 fail,
+typecheck exit 0, web build 21 routes, mobile 7/7. Audit 76/24/10/8/5
+of 123 (REQUIREMENTS_AUDIT_FINAL.md). Remaining: owner push approval,
+staging host, live credentials — OWNER_ACTIONS_ONLY.md.

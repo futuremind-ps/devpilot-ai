@@ -7,6 +7,7 @@ import type {
 } from '@devpilot/shared';
 import { emitAutomationEvent } from './automation-engine';
 import type { BusinessEntityKind, BusinessRecord, Store, UserRecord } from './store';
+import { runWithSystemContext } from './prisma-store';
 
 function fail(status: number, code: string, message: string): never {
   throw new HttpException({ error: { code, message } }, status);
@@ -152,16 +153,23 @@ export class BusinessService {
   private async put<T extends { id: string; workspaceId: string }>(kind: BusinessEntityKind, record: T): Promise<void> {
     await this.store.putBusinessEntity(kind, record as unknown as BusinessRecord);
   }
-  /** Load an entity and gate on its workspace (cross-tenant id -> 404). */
+  /** Load an entity and gate on its workspace (cross-tenant id -> 404).
+   *  Phase 10 RLS lane: the initial by-id lookup discovers the workspace,
+   *  so it runs on the explicit system lane; the gate right after binds
+   *  the tenant context (and 404s non-members) before anything is
+   *  exposed or mutated. */
   private async owned<T extends { workspaceId: string }>(
     kind: BusinessEntityKind, id: string, user: UserRecord, permission: string, label: string,
   ): Promise<T> {
-    const record = await this.get<T>(kind, id);
+    const record = await runWithSystemContext(() => this.get<T>(kind, id));
     if (!record) fail(404, 'not_found', `${label} not found`);
     await this.gate(user.id, record!.workspaceId, permission);
     return record!;
   }
-  /** Optional reference (clientId/leadId/...) must belong to this workspace. */
+  /** Optional reference (clientId/leadId/...) must belong to this workspace.
+   *  Called only after the gate (or owned()), so it deliberately stays on
+   *  the bound tenant context: under RLS a cross-tenant reference is
+   *  invisible and fails validation exactly like a missing one. */
   private async ref(kind: BusinessEntityKind, id: string | null, workspaceId: string, field: string): Promise<string | null> {
     if (!id) return null;
     const record = await this.get<{ workspaceId: string }>(kind, id);
@@ -678,14 +686,15 @@ export class BusinessService {
     };
   }
   async portalProject(user: UserRecord, projectId: string) {
-    const project = await this.store.findProject(projectId);
+    // By-id discovery on the system lane; resolvePortalClient gates next.
+    const project = await runWithSystemContext(() => this.store.findProject(projectId));
     if (!project) fail(404, 'not_found', 'project not found');
     const { role, client } = await this.resolvePortalClient(user, project!.workspaceId, 'portal:read');
     if (role === 'client' && project!.clientId !== client!.id) fail(404, 'not_found', 'project not found');
     return { project: await this.portalProjectShape(project!) };
   }
   async portalRequest(user: UserRecord, projectId: string, body: Body) {
-    const project = await this.store.findProject(projectId);
+    const project = await runWithSystemContext(() => this.store.findProject(projectId));
     if (!project) fail(404, 'not_found', 'project not found');
     const { role, client } = await this.resolvePortalClient(user, project!.workspaceId, 'portal:write');
     if (role === 'client' && project!.clientId !== client!.id) fail(404, 'not_found', 'project not found');
@@ -713,9 +722,11 @@ export class BusinessService {
     };
   }
   async portalApproveMilestone(user: UserRecord, milestoneId: string) {
-    const milestone = await this.store.findMilestone(milestoneId);
+    // By-id discovery (milestone + its project) on the system lane;
+    // resolvePortalClient gates on the discovered workspace next.
+    const milestone = await runWithSystemContext(() => this.store.findMilestone(milestoneId));
     if (!milestone) fail(404, 'not_found', 'milestone not found');
-    const project = await this.store.findProject(milestone!.projectId);
+    const project = await runWithSystemContext(() => this.store.findProject(milestone!.projectId));
     if (!project) fail(404, 'not_found', 'milestone not found');
     const { role, client } = await this.resolvePortalClient(user, milestone!.workspaceId, 'portal:write');
     if (role === 'client' && project!.clientId !== client!.id) fail(404, 'not_found', 'milestone not found');
@@ -1268,6 +1279,14 @@ export class BusinessService {
     try { event = JSON.parse(rawBody.toString('utf8')); }
     catch { fail(400, 'validation', 'webhook body must be JSON'); }
     if (event!.type !== 'checkout.session.completed') return { received: true, ignored: true };
+    // Phase 10 RLS lane: signature verified above; a payment webhook has
+    // no user/tenant session, so the database work runs on the explicit
+    // system lane (same as the GitHub/GitLab webhooks). The workspace is
+    // taken from Stripe-signed metadata and every write is scoped to it.
+    return runWithSystemContext(() => this.stripeCheckoutCompleted(event!));
+  }
+
+  private async stripeCheckoutCompleted(event: { data?: { object?: Record<string, unknown> } }) {
 
     const session = (event!.data?.object ?? {}) as Record<string, unknown>;
     const metadata = (session.metadata ?? {}) as Record<string, unknown>;
@@ -1413,8 +1432,13 @@ export class BusinessService {
       if (t.status === 'done') row.done += 1; else row.open += 1;
       perAssignee.set(t.assigneeId, row);
     }
+    // Assignee display names: User is self-only under RLS, so resolve
+    // names for this workspace's assignees (already gated reports:read,
+    // ids come from this tenant's tasks) on a narrow system lane,
+    // name only — same pattern as the comment author-name join.
     const tasksPerAssignee = await Promise.all([...perAssignee.values()].map(async (row) => ({
-      ...row, name: (await this.store.findUserById(row.userId))?.name ?? null,
+      ...row,
+      name: (await runWithSystemContext(() => this.store.findUserById(row.userId)))?.name ?? null,
     })));
 
     const openBySeverity: Record<string, number> = { critical: 0, high: 0, medium: 0, low: 0, info: 0 };

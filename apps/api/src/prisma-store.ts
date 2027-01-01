@@ -1,7 +1,14 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { PrismaClient } from '@prisma/client';
 import type { AiCodeReview, AiConversation, AiDocument, AiFeatureModels, AiMessage, AiProjectDraft, AiProviderKind, AppNotification, CiStatus, CodeReviewFinding, FindingSeverity, Integration, Label, Milestone, MilestoneStatus, NotificationType, Project, ProjectPlan, ProjectStatus, RepoBranch, RepoCheckRun, RepoCommit, RepoIssue, RepoProvider, RepoPullRequest, RepoRelease, Repository, SecurityFinding, SecurityScan, ApiMonitor, Incident, MonitorCheck, Sprint, SprintStatus, Task, TaskComment, TaskDependency, TaskPriority, TaskStatus, WorkspaceRole } from '@devpilot/shared';
-import type { AuthDeliveryRecord, AuthTokenPurpose, AuthTokenRecord, BusinessEntityKind, BusinessRecord, AiChunkRecord, AiProviderRecord, AiUsageRecord, AuditRecord, DeleteAccountPlan, DeleteAccountResult, FeatureFlagRecord, InvitationRecord, LoginEventRecord, MemberRecord, OAuthAccountRecord, OAuthProviderName, PlatformCounts, PushDeviceRecord, RecoveryCodeRecord, SessionRecord, Store, UserRecord, WebhookEventRecord, WorkspaceRecord } from './store';
+import { rlsRequireContext } from './env';
+import type { AuthDeliveryRecord, AuthTokenPurpose, AuthTokenRecord, BusinessEntityKind, BusinessRecord, AiChunkRecord, AiProviderRecord, AiUsageRecord, AuditRecord, DeleteAccountPlan, DeleteAccountResult, FeatureFlagRecord, InvitationRecord, LoginEventRecord, MemberRecord, OAuthAccountRecord, OAuthProviderName, PasskeyChallengeRecord, PasskeyCredentialRecord, PasskeyPurpose, PlatformCounts, PushDeviceRecord, RecoveryCodeRecord, SessionRecord, Store, StoredFileRecord, SupportTicketRecord, SupportTicketStatus, UserRecord, WebhookEventRecord, WorkspaceRecord, DatabaseRoleCheck,
+  // Phase 10 (W7): GitHub installation mapping + chunk embeddings.
+  GithubInstallationRecord, RepositoryRecord, ChunkEmbeddingRecord,
+  ChunkAnnHit, ChunkEmbeddingBackend } from './store';
+import {
+  buildAnnSearchSql, buildChunkEmbeddingUpsertSql, vectorLiteral, PGVECTOR_PROBE_SQL,
+} from './rag/pgvector';
 
 const roleToDb = (r: WorkspaceRole) => r.toUpperCase() as 'OWNER' | 'ADMIN' | 'MEMBER' | 'VIEWER' | 'CLIENT';
 const roleFromDb = (r: string) => r.toLowerCase() as WorkspaceRole;
@@ -34,20 +41,24 @@ const isoOrNull = (d: Date | null) => (d ? d.toISOString() : null);
  *     service change. Models whose policy needs BOTH ids (Notification,
  *     AiConversation) only auto-bind when both are present (Notification
  *     insert needs only workspaceId); otherwise they fall through.
- *  3. Bypass lane (app.bypass_rls='on') for operations with no tenant
- *     context: pre-auth lookups by email/token hash, webhook ingestion,
- *     monitor/automation sweeps, super-admin/platform counts, and — until
- *     the service binds (1) — by-id find/update/delete calls that carry no
- *     workspaceId argument. Those remain guarded by the service's
- *     membership check + 404; RLS does not yet back them. This is a
- *     documented transitional gap, not a silent one: set
- *     RLS_REQUIRE_CONTEXT=1 to turn step 3 into default-deny once the
- *     service binds a context for every tenant request (pre-auth/system
- *     paths must then use runWithSystemContext() explicitly).
+ *  3. Unbound fallback for operations with no tenant context and no
+ *     auto-bindable ids. Phase 10 closed the documented by-id lanes: every
+ *     initial by-id discovery lookup in the main + ai/business/collab/
+ *     security services now runs on the explicit system lane and is gated
+ *     immediately after (404 for non-members), the public status page and
+ *     monitor/automation sweeps rebind to the discovered tenant, and the
+ *     maintenance flag read is an explicit narrow system lane (see
+ *     docs/phase10-refactor-rls.md for the lane inventory). The fallback
+ *     therefore only fires on a programming error: it is default-deny
+ *     whenever rlsRequireContext() holds — always in production (opting
+ *     out with RLS_REQUIRE_CONTEXT=0 is a boot error), or with
+ *     RLS_REQUIRE_CONTEXT=1 elsewhere. Only non-production without the
+ *     flag keeps the transitional bypass fallback for local dev.
  *
  * RLS only bites when the API connects as the non-owner `devpilot_app`
- * role; as owner/superuser Postgres bypasses policies and this binding is
- * a harmless no-op. Production DATABASE_URL must use devpilot_app.
+ * role; as owner/superuser/BYPASSRLS Postgres bypasses policies. Phase 10
+ * checks the connecting role at startup (checkDatabaseRole, wired in
+ * create-app.ts): production refuses to boot on an unsafe role.
  */
 export interface TenantContext {
   workspaceId?: string;
@@ -57,26 +68,75 @@ export interface TenantContext {
 }
 const tenantContext = new AsyncLocalStorage<TenantContext>();
 export function runWithTenantContext<T>(ctx: TenantContext, fn: () => Promise<T>): Promise<T> {
-  return tenantContext.run(ctx, fn);
+  // The async wrapper matters: Prisma promises are lazy and only execute
+  // when awaited. `tenantContext.run(ctx, fn)` where fn returns a bare
+  // PrismaPromise would execute the query at the caller's await — outside
+  // this scope (found via the comment author-name lookup returning empty
+  // on Postgres). Awaiting inside the scope pins execution to it.
+  return tenantContext.run(ctx, async () => fn());
 }
 export function runWithSystemContext<T>(fn: () => Promise<T>): Promise<T> {
-  return tenantContext.run({ bypass: true }, fn);
+  return tenantContext.run({ bypass: true }, async () => fn());
 }
 export function getTenantContext(): TenantContext | undefined {
   return tenantContext.getStore();
 }
 /**
- * Bind the context for the remainder of the current async (request) scope.
+ * Phase 10 fix (found by strict-mode verification on real Postgres):
+ * AsyncLocalStorage.enterWith() inside an awaited helper does NOT
+ * propagate back to the caller's continuation — the caller's async
+ * context snapshot is restored when the helper returns. The Phase 9
+ * gate therefore bound { workspaceId, userId } only inside
+ * requirePermission itself; post-gate by-id operations in the caller
+ * silently ran unbound (transitional bypass fallback hid this; strict
+ * mode exposed it as empty/denied reads, e.g. comment lists).
+ *
+ * The fix is a request-scoped MUTABLE context object: create-app.ts
+ * wraps every HTTP request in runWithRequestContext(), and
+ * enterTenantContext() mutates that object, so a binding made by any
+ * nested helper is visible to every later operation in the request.
+ * Nested runWith*Context() scopes still create their own object and
+ * restore the request object afterwards. Outside a request scope
+ * (direct service calls in tests) enterTenantContext falls back to
+ * enterWith with its documented propagation limits; sweeps/webhooks
+ * bind explicit scoped contexts instead.
+ */
+export function runWithRequestContext<T>(fn: () => Promise<T>): Promise<T> {
+  return tenantContext.run({}, fn);
+}
+/**
+ * Bind the context for the remainder of the current request scope.
  * Used by the service gate: requireUser binds { userId }, then
  * requirePermission — after the membership check passes — rebinds
  * { workspaceId, userId } so every subsequent store operation in the
  * request (including by-id find/update/delete and sub-service calls that
- * share the gate) runs tenant-bound under RLS. Each HTTP request runs in
- * its own async context, so enterWith cannot leak into another request;
- * nested runWith*Context calls still override and restore correctly.
+ * share the gate) runs tenant-bound under RLS. Mutates the request
+ * context object (see runWithRequestContext); each HTTP request has its
+ * own object, so bindings cannot leak into another request.
  */
 export function enterTenantContext(ctx: TenantContext): void {
-  tenantContext.enterWith(ctx);
+  const current = tenantContext.getStore();
+  if (!current) {
+    tenantContext.enterWith({ ...ctx });
+    return;
+  }
+  delete current.workspaceId;
+  delete current.userId;
+  delete current.bypass;
+  Object.assign(current, ctx);
+}
+
+/** Pure decision behind checkDatabaseRole (unit-tested without a database). */
+export function evaluateDatabaseRole(input: {
+  role: string; isSuperuser: boolean; bypassRls: boolean; ownedTables: number;
+}): DatabaseRoleCheck {
+  const reasons: string[] = [];
+  if (input.isSuperuser) reasons.push(`role "${input.role}" is a superuser (RLS never applies)`);
+  if (input.bypassRls) reasons.push(`role "${input.role}" has BYPASSRLS (RLS never applies)`);
+  if (input.ownedTables > 0) {
+    reasons.push(`role "${input.role}" owns ${input.ownedTables} public table(s) (table owners bypass RLS unless FORCE, and can alter/drop policies)`);
+  }
+  return { ...input, safe: reasons.length === 0, reasons };
 }
 
 type ResolvedContext = { workspaceId: string; userId: string; bypass: boolean };
@@ -102,7 +162,9 @@ function extractIds(args: unknown): { workspaceId?: string; userId?: string } {
 
 function resolveContext(model: string | undefined, operation: string, args: unknown): ResolvedContext {
   const explicit = tenantContext.getStore();
-  if (explicit) {
+  // An empty request-scope object means "not bound yet" (pre-auth), not
+  // an explicit deny: fall through to auto-bind / the unbound fallback.
+  if (explicit && (explicit.workspaceId || explicit.userId || explicit.bypass)) {
     return { workspaceId: explicit.workspaceId ?? '', userId: explicit.userId ?? '', bypass: explicit.bypass === true };
   }
   // PushDevice upsert transfers ownership of an existing token row to the
@@ -114,7 +176,7 @@ function resolveContext(model: string | undefined, operation: string, args: unkn
   if ((ids.workspaceId || ids.userId) && (!needsBoth || (ids.workspaceId && ids.userId))) {
     return { workspaceId: ids.workspaceId ?? '', userId: ids.userId ?? '', bypass: false };
   }
-  return process.env.RLS_REQUIRE_CONTEXT === '1' ? DENY : BYPASS;
+  return rlsRequireContext() ? DENY : BYPASS;
 }
 
 /**
@@ -257,6 +319,91 @@ export class PrismaStore implements Store {
   }
   async createAuthDelivery(d: AuthDeliveryRecord) {
     await this.db.authDeliveryLog.create({ data: { id: d.id, userId: d.userId, purpose: d.purpose, channel: d.channel, status: d.status, createdAt: new Date(d.createdAt) } });
+  }
+  // ---- Phase 10 passkeys (WebAuthnCredential / WebAuthnChallenge).
+  // RLS is personal (userId = app_user_id() or bypass): registration/list/
+  // delete run under the caller's { userId } context; pre-auth login lookups
+  // and discoverable (userId=null) challenges run on the explicit system
+  // lane in the service, like other pre-auth lookups.
+  async createPasskeyChallenge(c: PasskeyChallengeRecord) {
+    await this.db.webAuthnChallenge.create({
+      data: {
+        id: c.id, userId: c.userId, challenge: c.challenge, purpose: c.purpose,
+        credentialId: c.credentialId, expiresAt: new Date(c.expiresAt),
+        usedAt: c.usedAt ? new Date(c.usedAt) : null, createdAt: new Date(c.createdAt),
+      },
+    });
+  }
+  async consumePasskeyChallenge(challenge: string, purpose: PasskeyPurpose, userId: string, allowAnonymousUser: boolean, at: string) {
+    // Atomic single-use consume: one UPDATE whose WHERE re-checks purpose,
+    // unused, unexpired and user binding; 0 rows = replay/expired/mismatch.
+    const r = await this.db.webAuthnChallenge.updateMany({
+      where: {
+        challenge, purpose, usedAt: null, expiresAt: { gt: new Date(at) },
+        ...(allowAnonymousUser ? { OR: [{ userId }, { userId: null }] } : { userId }),
+      },
+      data: { usedAt: new Date(at) },
+    });
+    if (r.count === 0) return undefined;
+    const row = await this.db.webAuthnChallenge.findUnique({ where: { challenge } });
+    if (!row) return undefined;
+    return {
+      id: row.id, userId: row.userId, challenge: row.challenge,
+      purpose: row.purpose as PasskeyPurpose, credentialId: row.credentialId,
+      expiresAt: iso(row.expiresAt), usedAt: isoOrNull(row.usedAt), createdAt: iso(row.createdAt),
+    };
+  }
+  async prunePasskeyChallenges(at: string) {
+    const r = await this.db.webAuthnChallenge.deleteMany({ where: { expiresAt: { lte: new Date(at) } } });
+    return r.count;
+  }
+  private mapPasskeyCredential(c: { id: string; userId: string; credentialId: string; publicKey: string; counter: number; transports: string | null; name: string | null; deviceName: string | null; aaguid: string | null; deviceType: string | null; backedUp: boolean; backupEligible: boolean; publicKeyAlgorithm: number | null; lastUsedAt: Date | null; createdAt: Date; updatedAt: Date }): PasskeyCredentialRecord {
+    let transports: string[] | null = null;
+    if (c.transports) {
+      try {
+        const parsed: unknown = JSON.parse(c.transports);
+        if (Array.isArray(parsed)) transports = parsed.filter((t): t is string => typeof t === 'string');
+      } catch { transports = null; }
+    }
+    return {
+      id: c.id, userId: c.userId, credentialId: c.credentialId, publicKey: c.publicKey,
+      counter: c.counter, transports, name: c.name, deviceName: c.deviceName,
+      aaguid: c.aaguid, deviceType: c.deviceType, backedUp: c.backedUp,
+      backupEligible: c.backupEligible, publicKeyAlgorithm: c.publicKeyAlgorithm,
+      lastUsedAt: isoOrNull(c.lastUsedAt), createdAt: iso(c.createdAt), updatedAt: iso(c.updatedAt),
+    };
+  }
+  async createPasskeyCredential(c: PasskeyCredentialRecord) {
+    await this.db.webAuthnCredential.create({
+      data: {
+        id: c.id, userId: c.userId, credentialId: c.credentialId, publicKey: c.publicKey,
+        counter: c.counter, transports: c.transports ? JSON.stringify(c.transports) : null,
+        name: c.name, deviceName: c.deviceName, aaguid: c.aaguid, deviceType: c.deviceType,
+        backedUp: c.backedUp, backupEligible: c.backupEligible,
+        publicKeyAlgorithm: c.publicKeyAlgorithm,
+        lastUsedAt: c.lastUsedAt ? new Date(c.lastUsedAt) : null,
+        createdAt: new Date(c.createdAt),
+      },
+    });
+  }
+  async listPasskeyCredentials(userId: string) {
+    const rows = await this.db.webAuthnCredential.findMany({ where: { userId }, orderBy: { createdAt: 'asc' } });
+    return rows.map((c) => this.mapPasskeyCredential(c));
+  }
+  async findPasskeyCredentialByCredentialId(credentialId: string) {
+    const row = await this.db.webAuthnCredential.findUnique({ where: { credentialId } });
+    return row ? this.mapPasskeyCredential(row) : undefined;
+  }
+  async deletePasskeyCredential(userId: string, id: string) {
+    const r = await this.db.webAuthnCredential.deleteMany({ where: { id, userId } });
+    return r.count > 0;
+  }
+  async updatePasskeyCredentialUse(id: string, expectedCounter: number, counter: number, backedUp: boolean, at: string) {
+    const r = await this.db.webAuthnCredential.updateMany({
+      where: { id, counter: expectedCounter },
+      data: { counter, backedUp, lastUsedAt: new Date(at) },
+    });
+    return r.count > 0;
   }
   async findUserByEmail(email: string) {
     const u = await this.db.user.findUnique({ where: { email } });
@@ -442,19 +589,40 @@ export class PrismaStore implements Store {
   }
   async updateLabel(l: Label) { await this.db.taskLabel.update({ where: { id: l.id }, data: { name: l.name, color: l.color } }); }
   async deleteLabel(id: string) { await this.db.taskLabel.delete({ where: { id } }); }
-  private mapComment(c: { id: string; workspaceId: string; taskId: string; authorId: string; body: string; createdAt: Date; updatedAt: Date; author?: { name: string } }): TaskComment {
-    return { id: c.id, workspaceId: c.workspaceId, taskId: c.taskId, authorId: c.authorId, authorName: c.author?.name ?? '', body: c.body, createdAt: iso(c.createdAt), updatedAt: iso(c.updatedAt) };
+  private mapComment(c: { id: string; workspaceId: string; taskId: string; authorId: string; body: string; createdAt: Date; updatedAt: Date }, authorName = ''): TaskComment {
+    return { id: c.id, workspaceId: c.workspaceId, taskId: c.taskId, authorId: c.authorId, authorName, body: c.body, createdAt: iso(c.createdAt), updatedAt: iso(c.updatedAt) };
+  }
+  /**
+   * Phase 10 (comment author-name join): `User` is self-only under RLS, so
+   * a Prisma `include: { author }` under a tenant context silently returns
+   * no author row and every co-member comment lost its name. Comments are
+   * fetched first under the caller's bound context (cross-tenant rows are
+   * invisible there); only then are display names for THOSE rows' authors
+   * resolved on a narrow system lane selecting id+name only — never email
+   * or credential columns, and never for a comment the caller could not
+   * already read. (Denormalizing authorName onto TaskComment, as Message
+   * does, remains the cleaner long-term fix; it needs a schema migration.)
+   */
+  private async withAuthorNames<T extends { authorId: string }>(rows: T[]): Promise<Map<string, string>> {
+    const authorIds = [...new Set(rows.map((r) => r.authorId))];
+    if (!authorIds.length) return new Map();
+    const users = await runWithSystemContext(() =>
+      this.db.user.findMany({ where: { id: { in: authorIds } }, select: { id: true, name: true } }));
+    return new Map(users.map((u) => [u.id, u.name]));
   }
   async createComment(c: TaskComment) {
     await this.db.taskComment.create({ data: { id: c.id, workspaceId: c.workspaceId, taskId: c.taskId, authorId: c.authorId, body: c.body, createdAt: new Date(c.createdAt), updatedAt: new Date(c.updatedAt) } });
   }
   async findComment(id: string) {
-    const c = await this.db.taskComment.findUnique({ where: { id }, include: { author: { select: { name: true } } } });
-    return c && !c.deletedAt ? this.mapComment(c) : undefined;
+    const c = await this.db.taskComment.findUnique({ where: { id } });
+    if (!c || c.deletedAt) return undefined;
+    const names = await this.withAuthorNames([c]);
+    return this.mapComment(c, names.get(c.authorId) ?? '');
   }
   async listComments(taskId: string) {
-    const rows = await this.db.taskComment.findMany({ where: { taskId, deletedAt: null }, include: { author: { select: { name: true } } }, orderBy: { createdAt: 'asc' } });
-    return rows.map((c) => this.mapComment(c));
+    const rows = await this.db.taskComment.findMany({ where: { taskId, deletedAt: null }, orderBy: { createdAt: 'asc' } });
+    const names = await this.withAuthorNames(rows);
+    return rows.map((c) => this.mapComment(c, names.get(c.authorId) ?? ''));
   }
   async deleteComment(id: string) { await this.db.taskComment.delete({ where: { id } }); }
   async createDependency(d: TaskDependency) {
@@ -504,13 +672,17 @@ export class PrismaStore implements Store {
     const rows = await this.db.integration.findMany({ where: { workspaceId }, orderBy: { createdAt: 'asc' } });
     return rows.map((r) => this.mapIntegration(r));
   }
-  private mapRepository(r: { id: string; workspaceId: string; integrationId: string | null; projectId: string | null; provider: string; externalId: string; owner: string; name: string; fullName: string; description: string | null; language: string | null; stars: number; forks: number; openIssues: number; url: string; defaultBranch: string; isPrivate: boolean; ciStatus: string; lastSyncedAt: Date | null; createdAt: Date; updatedAt: Date }): Repository {
-    return { id: r.id, workspaceId: r.workspaceId, integrationId: r.integrationId, projectId: r.projectId, provider: r.provider as RepoProvider, externalId: r.externalId, owner: r.owner, name: r.name, fullName: r.fullName, description: r.description ?? '', language: r.language, stars: r.stars, forks: r.forks, openIssues: r.openIssues, url: r.url, defaultBranch: r.defaultBranch, isPrivate: r.isPrivate, ciStatus: r.ciStatus as CiStatus, lastSyncedAt: isoOrNull(r.lastSyncedAt), createdAt: iso(r.createdAt), updatedAt: iso(r.updatedAt) };
+  private mapRepository(r: { id: string; workspaceId: string; integrationId: string | null; githubInstallationId?: string | null; projectId: string | null; provider: string; externalId: string; owner: string; name: string; fullName: string; description: string | null; language: string | null; stars: number; forks: number; openIssues: number; url: string; defaultBranch: string; isPrivate: boolean; ciStatus: string; lastSyncedAt: Date | null; createdAt: Date; updatedAt: Date }): RepositoryRecord {
+    return { id: r.id, workspaceId: r.workspaceId, integrationId: r.integrationId, githubInstallationId: r.githubInstallationId ?? null, projectId: r.projectId, provider: r.provider as RepoProvider, externalId: r.externalId, owner: r.owner, name: r.name, fullName: r.fullName, description: r.description ?? '', language: r.language, stars: r.stars, forks: r.forks, openIssues: r.openIssues, url: r.url, defaultBranch: r.defaultBranch, isPrivate: r.isPrivate, ciStatus: r.ciStatus as CiStatus, lastSyncedAt: isoOrNull(r.lastSyncedAt), createdAt: iso(r.createdAt), updatedAt: iso(r.updatedAt) };
   }
-  private repoData(r: Repository) {
-    return { workspaceId: r.workspaceId, integrationId: r.integrationId, projectId: r.projectId, provider: r.provider, externalId: r.externalId, owner: r.owner, name: r.name, fullName: r.fullName, description: r.description || null, language: r.language, stars: r.stars, forks: r.forks, openIssues: r.openIssues, url: r.url, defaultBranch: r.defaultBranch, isPrivate: r.isPrivate, ciStatus: r.ciStatus, lastSyncedAt: r.lastSyncedAt ? new Date(r.lastSyncedAt) : null };
+  private repoData(r: RepositoryRecord) {
+    // githubInstallationId only when explicitly set (incl. null to
+    // unlink): omitting it preserves an existing link on plain re-sync.
+    return { workspaceId: r.workspaceId, integrationId: r.integrationId,
+      ...(r.githubInstallationId !== undefined ? { githubInstallationId: r.githubInstallationId } : {}),
+      projectId: r.projectId, provider: r.provider, externalId: r.externalId, owner: r.owner, name: r.name, fullName: r.fullName, description: r.description || null, language: r.language, stars: r.stars, forks: r.forks, openIssues: r.openIssues, url: r.url, defaultBranch: r.defaultBranch, isPrivate: r.isPrivate, ciStatus: r.ciStatus, lastSyncedAt: r.lastSyncedAt ? new Date(r.lastSyncedAt) : null };
   }
-  async upsertRepository(r: Repository) {
+  async upsertRepository(r: RepositoryRecord) {
     const existing = await this.db.repository.findFirst({ where: { workspaceId: r.workspaceId, provider: r.provider, externalId: r.externalId } });
     const data = this.repoData(r);
     if (existing && r.projectId === null) data.projectId = existing.projectId;
@@ -531,7 +703,7 @@ export class PrismaStore implements Store {
     const rows = await this.db.repository.findMany({ where: { provider, fullName: { equals: fullName, mode: 'insensitive' } } });
     return rows.map((r) => this.mapRepository(r));
   }
-  async updateRepository(r: Repository) { await this.db.repository.update({ where: { id: r.id }, data: this.repoData(r) }); }
+  async updateRepository(r: RepositoryRecord) { await this.db.repository.update({ where: { id: r.id }, data: this.repoData(r) }); }
   async deleteRepository(id: string) { await this.db.repository.delete({ where: { id } }); }
   async upsertBranch(b: RepoBranch) {
     await this.db.repositoryBranch.upsert({
@@ -718,7 +890,7 @@ export class PrismaStore implements Store {
         id: d.id, workspaceId: d.workspaceId, knowledgeBaseId: kb.id, title: d.title,
         sourceType: 'upload', embeddingMethod: d.embeddingMethod, status: 'INDEXED',
         createdAt: new Date(d.createdAt),
-        chunks: { create: chunks.map((c) => ({ id: c.id, workspaceId: c.workspaceId, chunkIndex: c.chunkIndex, content: c.content, tokenCount: Math.ceil(c.content.length / 4), embedding: { method: c.embeddingMethod, vector: c.embedding } as object })) },
+        chunks: { create: chunks.map((c) => ({ id: c.id, workspaceId: c.workspaceId, chunkIndex: c.chunkIndex, content: c.content, tokenCount: Math.ceil(c.content.length / 4), embedding: { method: c.embeddingMethod, vector: c.embedding } as object, embeddingModel: c.embeddingModel ?? null, embeddingDimension: c.embeddingDimension ?? (c.embedding.length || null) })) },
       },
     });
   }
@@ -737,8 +909,11 @@ export class PrismaStore implements Store {
   async listAiChunks(workspaceId: string) {
     const rows = await this.db.documentChunk.findMany({ where: { workspaceId }, include: { document: { select: { title: true, deletedAt: true } } }, take: 5000 });
     return rows.filter((c) => !c.document.deletedAt).map((c) => {
-      const emb = (c.embedding ?? {}) as { method?: string; vector?: number[] };
-      return { id: c.id, workspaceId: c.workspaceId, documentId: c.documentId, documentTitle: c.document.title, chunkIndex: c.chunkIndex, content: c.content, embeddingMethod: emb.method === 'provider' ? 'provider' as const : 'local-hash' as const, embedding: Array.isArray(emb.vector) ? emb.vector : [] };
+      // Legacy Json is {method, vector} (this store) or a bare number[]
+      // (schema/backfill shape); accept both, never guess a method.
+      const raw = c.embedding as { method?: string; vector?: number[] } | number[] | null;
+      const emb = Array.isArray(raw) ? { vector: raw } : (raw ?? {});
+      return { id: c.id, workspaceId: c.workspaceId, documentId: c.documentId, documentTitle: c.document.title, chunkIndex: c.chunkIndex, content: c.content, embeddingMethod: emb.method === 'provider' ? 'provider' as const : 'local-hash' as const, embedding: Array.isArray(emb.vector) ? emb.vector : [], embeddingModel: c.embeddingModel, embeddingDimension: c.embeddingDimension };
     });
   }
   private mapConversation(c: { id: string; workspaceId: string; userId: string; title: string | null; createdAt: Date; updatedAt: Date }): AiConversation {
@@ -1056,6 +1231,31 @@ export class PrismaStore implements Store {
   // concurrent first-writes of the same key could duplicate a row — the
   // admin surface is low-traffic and reads take the most recently updated.
   async ping() { await this.db.$queryRaw`SELECT 1`; }
+
+  /**
+   * Phase 10 startup guard: RLS is silently inert when the API connects as
+   * table owner, superuser, or a BYPASSRLS role, so inspect the connecting
+   * role in pg_roles (+ public-table ownership) at boot. create-app.ts
+   * refuses to start in production when `safe` is false and warns
+   * elsewhere. The query itself needs no tenant context (catalog read).
+   */
+  async checkDatabaseRole(): Promise<DatabaseRoleCheck> {
+    const rows = await this.base.$queryRaw<Array<{
+      role: string; is_superuser: boolean; bypass_rls: boolean; owned_tables: number;
+    }>>`
+      SELECT current_user AS role,
+             COALESCE((SELECT rolsuper FROM pg_roles WHERE rolname = current_user), false) AS is_superuser,
+             COALESCE((SELECT rolbypassrls FROM pg_roles WHERE rolname = current_user), false) AS bypass_rls,
+             (SELECT count(*)::int FROM pg_class c
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+               WHERE n.nspname = 'public' AND c.relkind = 'r'
+                 AND pg_get_userbyid(c.relowner) = current_user) AS owned_tables`;
+    const row = rows[0] ?? { role: 'unknown', is_superuser: false, bypass_rls: false, owned_tables: 0 };
+    return evaluateDatabaseRole({
+      role: row.role, isSuperuser: row.is_superuser,
+      bypassRls: row.bypass_rls, ownedTables: Number(row.owned_tables),
+    });
+  }
   private mapFeatureFlag(x: { key: string; enabled: boolean; description: string | null; createdAt: Date; updatedAt: Date }): FeatureFlagRecord {
     return { key: x.key, enabled: x.enabled, description: x.description ?? '', createdAt: iso(x.createdAt), updatedAt: iso(x.updatedAt) };
   }
@@ -1133,6 +1333,129 @@ export class PrismaStore implements Store {
     return rows.map((a) => ({ id: a.id, workspaceId: a.workspaceId, actorId: a.actorId, action: a.action, entityType: a.entityType, entityId: a.entityId, metadata: (a.metadata ?? {}) as Record<string, unknown>, createdAt: iso(a.createdAt) }));
   }
 
+  // ---- Phase 10 (W8): stored files + support tickets.
+  // RLS: StoredFile/SupportTicket carry workspaceId policies; file paths
+  // run tenant-bound after the membership gate, the admin ticket queue
+  // runs on the explicit system lane (platform admin, audited).
+  // scanStatus 'unavailable' has no DB enum value: persisted as SKIPPED
+  // with scanDetails.status='unavailable' and mapped back on read, so the
+  // API never reports an unscanned file as clean or as policy-skipped.
+  private mapStoredFile(r: {
+    id: string; workspaceId: string; storageKey: string; bucket: string | null;
+    provider: string; originalName: string | null; mimeType: string; sizeBytes: bigint;
+    checksumSha256: string | null; uploadedById: string | null; scanStatus: string;
+    scannedAt: Date | null; scanDetails: unknown; purpose: string | null;
+    metadata: unknown; deletedAt: Date | null; createdAt: Date; updatedAt: Date;
+  }): StoredFileRecord {
+    const scanDetails = (r.scanDetails ?? null) as Record<string, unknown> | null;
+    const scanStatus = r.scanStatus === 'SKIPPED' && scanDetails?.status === 'unavailable'
+      ? 'unavailable' as const
+      : r.scanStatus.toLowerCase() as StoredFileRecord['scanStatus'];
+    return {
+      id: r.id, workspaceId: r.workspaceId, storageKey: r.storageKey, bucket: r.bucket,
+      provider: r.provider.toLowerCase() as StoredFileRecord['provider'],
+      originalName: r.originalName, mimeType: r.mimeType, sizeBytes: Number(r.sizeBytes),
+      checksumSha256: r.checksumSha256, uploadedById: r.uploadedById, scanStatus,
+      scannedAt: isoOrNull(r.scannedAt), scanDetails, purpose: r.purpose,
+      metadata: (r.metadata ?? {}) as Record<string, unknown>,
+      deletedAt: isoOrNull(r.deletedAt), createdAt: iso(r.createdAt), updatedAt: iso(r.updatedAt),
+    };
+  }
+  private storedFileData(f: StoredFileRecord) {
+    return {
+      workspaceId: f.workspaceId, storageKey: f.storageKey, bucket: f.bucket,
+      provider: f.provider.toUpperCase() as 'LOCAL' | 'S3' | 'R2' | 'MINIO',
+      originalName: f.originalName, mimeType: f.mimeType, sizeBytes: BigInt(f.sizeBytes),
+      checksumSha256: f.checksumSha256, uploadedById: f.uploadedById,
+      scanStatus: (f.scanStatus === 'unavailable' ? 'SKIPPED' : f.scanStatus.toUpperCase()) as
+        'PENDING' | 'CLEAN' | 'INFECTED' | 'FAILED' | 'SKIPPED',
+      scannedAt: f.scannedAt ? new Date(f.scannedAt) : null,
+      scanDetails: (f.scanDetails ?? undefined) as object | undefined,
+      purpose: f.purpose, metadata: f.metadata as object,
+      deletedAt: f.deletedAt ? new Date(f.deletedAt) : null,
+    };
+  }
+  async createStoredFile(f: StoredFileRecord) {
+    await this.db.storedFile.create({
+      data: { id: f.id, ...this.storedFileData(f), createdAt: new Date(f.createdAt), updatedAt: new Date(f.updatedAt) },
+    });
+  }
+  async findStoredFile(id: string) {
+    const row = await this.db.storedFile.findUnique({ where: { id } });
+    return row ? this.mapStoredFile(row) : undefined;
+  }
+  async listStoredFiles(workspaceId: string) {
+    const rows = await this.db.storedFile.findMany({
+      where: { workspaceId, deletedAt: null }, orderBy: { createdAt: 'desc' }, take: 500,
+    });
+    return rows.map((r) => this.mapStoredFile(r));
+  }
+  async updateStoredFile(f: StoredFileRecord) {
+    await this.db.storedFile.update({ where: { id: f.id }, data: this.storedFileData(f) });
+  }
+  async storedFileUsageBytes(workspaceId: string) {
+    const agg = await this.db.storedFile.aggregate({
+      where: { workspaceId, deletedAt: null }, _sum: { sizeBytes: true },
+    });
+    return Number(agg._sum.sizeBytes ?? 0n);
+  }
+  private mapSupportTicket(r: {
+    id: string; workspaceId: string; requesterId: string; assigneeId: string | null;
+    subject: string; body: string; status: string; priority: string;
+    category: string | null; source: string; tags: unknown;
+    firstResponseAt: Date | null; lastReplyAt: Date | null; slaDueAt: Date | null;
+    resolvedAt: Date | null; closedAt: Date | null; createdAt: Date; updatedAt: Date;
+  }): SupportTicketRecord {
+    return {
+      id: r.id, workspaceId: r.workspaceId, requesterId: r.requesterId, assigneeId: r.assigneeId,
+      subject: r.subject, body: r.body,
+      status: r.status.toLowerCase() as SupportTicketRecord['status'],
+      priority: r.priority.toLowerCase() as SupportTicketRecord['priority'],
+      category: r.category, source: r.source,
+      tags: Array.isArray(r.tags) ? r.tags.filter((t): t is string => typeof t === 'string') : [],
+      firstResponseAt: isoOrNull(r.firstResponseAt), lastReplyAt: isoOrNull(r.lastReplyAt),
+      slaDueAt: isoOrNull(r.slaDueAt), resolvedAt: isoOrNull(r.resolvedAt),
+      closedAt: isoOrNull(r.closedAt), createdAt: iso(r.createdAt), updatedAt: iso(r.updatedAt),
+    };
+  }
+  private supportTicketData(t: SupportTicketRecord) {
+    return {
+      workspaceId: t.workspaceId, requesterId: t.requesterId, assigneeId: t.assigneeId,
+      subject: t.subject, body: t.body,
+      status: t.status.toUpperCase() as 'OPEN' | 'IN_PROGRESS' | 'WAITING' | 'RESOLVED' | 'CLOSED',
+      priority: t.priority.toUpperCase() as 'LOW' | 'MEDIUM' | 'HIGH' | 'URGENT',
+      category: t.category, source: t.source, tags: t.tags as object,
+      firstResponseAt: t.firstResponseAt ? new Date(t.firstResponseAt) : null,
+      lastReplyAt: t.lastReplyAt ? new Date(t.lastReplyAt) : null,
+      slaDueAt: t.slaDueAt ? new Date(t.slaDueAt) : null,
+      resolvedAt: t.resolvedAt ? new Date(t.resolvedAt) : null,
+      closedAt: t.closedAt ? new Date(t.closedAt) : null,
+    };
+  }
+  async createSupportTicket(t: SupportTicketRecord) {
+    await this.db.supportTicket.create({
+      data: { id: t.id, ...this.supportTicketData(t), createdAt: new Date(t.createdAt), updatedAt: new Date(t.updatedAt) },
+    });
+  }
+  async findSupportTicket(id: string) {
+    const row = await this.db.supportTicket.findUnique({ where: { id } });
+    return row ? this.mapSupportTicket(row) : undefined;
+  }
+  async listSupportTickets(filter: { workspaceId?: string; requesterId?: string; status?: SupportTicketStatus; limit?: number }) {
+    const rows = await this.db.supportTicket.findMany({
+      where: {
+        ...(filter.workspaceId ? { workspaceId: filter.workspaceId } : {}),
+        ...(filter.requesterId ? { requesterId: filter.requesterId } : {}),
+        ...(filter.status ? { status: filter.status.toUpperCase() as 'OPEN' | 'IN_PROGRESS' | 'WAITING' | 'RESOLVED' | 'CLOSED' } : {}),
+      },
+      orderBy: { createdAt: 'desc' }, take: Math.min(500, Math.max(1, filter.limit ?? 100)),
+    });
+    return rows.map((r) => this.mapSupportTicket(r));
+  }
+  async updateSupportTicket(t: SupportTicketRecord) {
+    await this.db.supportTicket.update({ where: { id: t.id }, data: this.supportTicketData(t) });
+  }
+
   /**
    * Phase 9 account deletion, one transaction. The service calls this under
    * runWithSystemContext (after password/MFA + sole-owner policy check):
@@ -1167,6 +1490,7 @@ export class PrismaStore implements Store {
       await tx.messageReaction.deleteMany({ where: { userId } });
       await tx.supportTicket.deleteMany({ where: { requesterId: userId } });
       await tx.supportTicket.updateMany({ where: { assigneeId: userId }, data: { assigneeId: null } });
+      await tx.storedFile.updateMany({ where: { uploadedById: userId }, data: { uploadedById: null } });
       // Shared-workspace traces: unassign, pseudonymize display names.
       await tx.task.updateMany({ where: { assigneeId: userId }, data: { assigneeId: null } });
       await tx.message.updateMany({ where: { authorId: userId }, data: { authorName: 'Deleted user' } });
@@ -1221,4 +1545,136 @@ export class PrismaStore implements Store {
       };
     });
   }
+  // ---------------------------------------------------------------------
+  // Phase 10 (W7): GitHub App installation mapping + chunk embeddings.
+  // Separate section by design (parallel workers own passkey/file parts).
+  // RLS: GithubInstallation/ChunkEmbedding carry workspaceId policies.
+  // create/list auto-bind from workspaceId; findByInstallationId is a
+  // system-lane discovery lookup (webhook routing, 409 check) — callers
+  // wrap it in runWithSystemContext and gate before exposing anything.
+  // Raw pgvector SQL runs via inContext so the tenant settings are bound
+  // for the whole transaction, exactly like model operations.
+  private mapGithubInstallation(r: {
+    id: string; workspaceId: string; installationId: bigint; accountId: bigint | null;
+    accountLogin: string; accountType: string; permissions: unknown; events: unknown;
+    repositorySelection: string | null; status: string; suspendedAt: Date | null;
+    removedAt: Date | null; linkedById: string | null; linkedAt: Date;
+    lastEventAt: Date | null; createdAt: Date; updatedAt: Date;
+  }): GithubInstallationRecord {
+    return {
+      id: r.id, workspaceId: r.workspaceId,
+      installationId: r.installationId.toString(),
+      accountId: r.accountId?.toString() ?? null,
+      accountLogin: r.accountLogin,
+      accountType: r.accountType === 'ORGANIZATION' ? 'ORGANIZATION' : 'USER',
+      permissions: (r.permissions ?? {}) as Record<string, string>,
+      events: Array.isArray(r.events) ? r.events as string[] : [],
+      repositorySelection: r.repositorySelection,
+      status: r.status as GithubInstallationRecord['status'],
+      suspendedAt: isoOrNull(r.suspendedAt), removedAt: isoOrNull(r.removedAt),
+      linkedById: r.linkedById, linkedAt: iso(r.linkedAt),
+      lastEventAt: isoOrNull(r.lastEventAt),
+      createdAt: iso(r.createdAt), updatedAt: iso(r.updatedAt),
+    };
+  }
+  private githubInstallationData(r: GithubInstallationRecord) {
+    return {
+      workspaceId: r.workspaceId,
+      installationId: BigInt(r.installationId),
+      accountId: r.accountId ? BigInt(r.accountId) : null,
+      accountLogin: r.accountLogin, accountType: r.accountType,
+      permissions: r.permissions as object, events: r.events as object,
+      repositorySelection: r.repositorySelection, status: r.status,
+      suspendedAt: r.suspendedAt ? new Date(r.suspendedAt) : null,
+      removedAt: r.removedAt ? new Date(r.removedAt) : null,
+      linkedById: r.linkedById, linkedAt: new Date(r.linkedAt),
+      lastEventAt: r.lastEventAt ? new Date(r.lastEventAt) : null,
+    };
+  }
+  async createGithubInstallation(r: GithubInstallationRecord) {
+    // Global unique on installationId is the last line of defence against
+    // double-binding; the service checks first for a clean 409.
+    await this.db.githubInstallation.create({
+      data: { id: r.id, ...this.githubInstallationData(r), createdAt: new Date(r.createdAt) },
+    });
+  }
+  async findGithubInstallationByInstallationId(installationId: string) {
+    const row = await this.db.githubInstallation.findUnique({
+      where: { installationId: BigInt(installationId) },
+    });
+    return row ? this.mapGithubInstallation(row) : undefined;
+  }
+  async listGithubInstallations(workspaceId: string) {
+    const rows = await this.db.githubInstallation.findMany({
+      where: { workspaceId }, orderBy: { createdAt: 'asc' },
+    });
+    return rows.map((r) => this.mapGithubInstallation(r));
+  }
+  async updateGithubInstallation(r: GithubInstallationRecord) {
+    await this.db.githubInstallation.update({
+      where: { id: r.id }, data: this.githubInstallationData(r),
+    });
+  }
+  async deleteGithubInstallation(id: string) {
+    // Repository.githubInstallationId is SetNull on delete, but unlink
+    // explicitly first so the count/behaviour matches the in-memory store.
+    await this.unlinkRepositoriesFromGithubInstallation(id);
+    await this.db.githubInstallation.delete({ where: { id } });
+  }
+  async unlinkRepositoriesFromGithubInstallation(githubInstallationRowId: string) {
+    const res = await this.db.repository.updateMany({
+      where: { githubInstallationId: githubInstallationRowId },
+      data: { githubInstallationId: null },
+    });
+    return res.count;
+  }
+  async listRepositoriesByGithubInstallation(githubInstallationRowId: string) {
+    const rows = await this.db.repository.findMany({
+      where: { githubInstallationId: githubInstallationRowId }, orderBy: { fullName: 'asc' },
+    });
+    return rows.map((r) => this.mapRepository(r));
+  }
+
+  private pgvectorProbeCache: { at: number; available: boolean } | null = null;
+  async chunkEmbeddingBackend(): Promise<ChunkEmbeddingBackend> {
+    const cached = this.pgvectorProbeCache;
+    if (cached && Date.now() - cached.at < 60_000) {
+      return cached.available ? 'pgvector' : 'unavailable';
+    }
+    let available = false;
+    try {
+      // Probe on the system lane: pg_extension/to_regclass are catalog
+      // reads, not tenant data.
+      const rows = await this.inContext({ bypass: true }, (tx) =>
+        tx.$queryRawUnsafe<Array<{ extensionPresent: boolean; tablePresent: boolean }>>(PGVECTOR_PROBE_SQL));
+      available = Boolean(rows[0]?.extensionPresent && rows[0]?.tablePresent);
+    } catch {
+      available = false; // labelled fallback, never a broken ingest/search
+    }
+    this.pgvectorProbeCache = { at: Date.now(), available };
+    return available ? 'pgvector' : 'unavailable';
+  }
+  async upsertChunkEmbedding(r: ChunkEmbeddingRecord): Promise<boolean> {
+    const sql = buildChunkEmbeddingUpsertSql(r.dimension);
+    if (!sql || r.embedding.length !== r.dimension) return false;
+    if ((await this.chunkEmbeddingBackend()) !== 'pgvector') return false;
+    await this.inContext({ workspaceId: r.workspaceId }, (tx) =>
+      tx.$executeRawUnsafe(sql, r.id, r.workspaceId, r.chunkId, r.embeddingModel,
+        r.embeddingMethod, r.dimension, vectorLiteral(r.embedding)));
+    return true;
+  }
+  async searchChunkEmbeddingsAnn(q: {
+    workspaceId: string; embeddingModel: string; vector: number[]; limit: number;
+  }): Promise<ChunkAnnHit[] | null> {
+    const sql = buildAnnSearchSql(q.vector.length);
+    if (!sql) return null;
+    if ((await this.chunkEmbeddingBackend()) !== 'pgvector') return null;
+    const rows = await this.inContext({ workspaceId: q.workspaceId }, (tx) =>
+      tx.$queryRawUnsafe<Array<{
+        chunkId: string; documentId: string; documentTitle: string;
+        chunkIndex: number; content: string; cosine: number;
+      }>>(sql, vectorLiteral(q.vector), q.workspaceId, q.embeddingModel, q.limit));
+    return rows.map((r) => ({ ...r, cosine: Number(r.cosine) }));
+  }
+
 }

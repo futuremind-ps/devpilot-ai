@@ -13,10 +13,15 @@
 #
 # Multi-stage, runs as the unprivileged `node` user.
 #
-# NOTE: this image has NOT been built locally — the development
-# environment has no Docker. The manifest-only `npm ci` step was
-# simulated locally (dry-run) and is in sync; the full build must be
-# verified on a machine with Docker before any deployment.
+# NOTE: built and Trivy-scanned in CI (Phase 9, run #3 green); the
+# development environment itself has no Docker, so local builds are
+# still unverified here.
+#
+# Base image pin policy (Phase 10): node:22-bookworm-slim floats
+# within the Node 22 line so security patches flow on rebuild (the
+# Trivy CRITICAL gate depends on it); pin exact 22.x.y + digest at
+# release time if reproducibility is required. Dependabot (docker
+# ecosystem) proposes base-image updates.
 #
 # Next.js `output: 'standalone'` is not enabled in next.config.mjs
 # (changing app config is out of scope for the infrastructure phase),

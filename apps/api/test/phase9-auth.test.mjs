@@ -502,12 +502,10 @@ test('OAuth: mock Google provider end-to-end (PKCE, create, re-login, verified-e
   }
 });
 
-test('passkeys: explicitly partial — status says so and options returns 501', async () => {
+test('passkeys: implemented in Phase 10 — status says so, options requires auth (no 501)', async () => {
   const status = await req('GET', '/auth/passkeys/status');
   assert.equal(status.status, 200);
-  assert.equal(status.json.implemented, false);
-  assert.equal(status.json.status, 'partial');
+  assert.equal(status.json.implemented, true);
   const options = await req('POST', '/auth/passkeys/register/options', { body: {} });
-  assert.equal(options.status, 501);
-  assert.equal(options.json.error.code, 'passkeys_not_implemented');
+  assert.notEqual(options.status, 501);
 });

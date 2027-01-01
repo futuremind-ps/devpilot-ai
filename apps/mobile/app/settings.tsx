@@ -1,9 +1,40 @@
-import React, { useState } from 'react';
-import { I18nManager, Switch, Text, View } from 'react-native';
+import React, { useCallback, useEffect, useState } from 'react';
+import { Alert, I18nManager, Share, Switch, Text, View } from 'react-native';
 import Constants from 'expo-constants';
 import { useApp } from '../lib/store';
 import { registerPushDevice } from '../lib/push';
-import { Btn, Card, ErrorBox, Field, H2, Muted, Screen, errorText, styles } from '../components/ui';
+import { ApiError } from '../lib/api-core';
+import { Badge, Btn, Card, ErrorBox, Field, H2, Loading, Muted, Screen, errorText, styles } from '../components/ui';
+
+// Phase 10 — sessions/devices + data export contracts (see
+// docs/phase10-web-mobile.md): GET /auth/sessions, DELETE /auth/sessions/:id,
+// POST /auth/sessions/revoke-others, GET /auth/me/export (JSON, shared via
+// the system share sheet; no file-system dependency). 404/501/503 render an
+// explicit not-available message, never a fake success.
+interface SessionRow {
+  id: string; current: boolean; device: string | null;
+  createdAt: string | null; lastSeenAt: string | null;
+}
+const strOrNull = (v: unknown): string | null => (typeof v === 'string' && v ? v : null);
+function parseSessions(payload: unknown): SessionRow[] {
+  const root = (payload ?? {}) as Record<string, unknown>;
+  const list = (Array.isArray(payload) ? payload : root.sessions ?? []) as unknown[];
+  if (!Array.isArray(list)) return [];
+  return list.flatMap((entry) => {
+    const row = (entry ?? {}) as Record<string, unknown>;
+    const id = strOrNull(row.id) ?? strOrNull(row.sessionId);
+    if (!id) return [];
+    return [{
+      id,
+      current: row.current === true || row.isCurrent === true,
+      device: strOrNull(row.device) ?? strOrNull(row.deviceName) ?? strOrNull(row.userAgent) ?? strOrNull(row.client),
+      createdAt: strOrNull(row.createdAt),
+      lastSeenAt: strOrNull(row.lastSeenAt) ?? strOrNull(row.lastUsedAt) ?? strOrNull(row.lastActiveAt),
+    }];
+  });
+}
+const isUnavailable = (err: unknown): boolean =>
+  err instanceof ApiError && (err.status === 404 || err.status === 501 || err.status === 503);
 
 export default function Settings() {
   const { user, workspace, workspaces, setWorkspace, settings, updateSettings, signOut, api, t, colors } = useApp();
@@ -13,6 +44,78 @@ export default function Settings() {
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deletePassword, setDeletePassword] = useState('');
   const [deleteMfa, setDeleteMfa] = useState('');
+  const [sessions, setSessions] = useState<SessionRow[]>([]);
+  const [sessionsState, setSessionsState] = useState<'loading' | 'ready' | 'unavailable' | 'error'>('loading');
+  const [sessionsError, setSessionsError] = useState<string | null>(null);
+  const [exporting, setExporting] = useState(false);
+
+  const loadSessions = useCallback(async () => {
+    setSessionsState('loading');
+    setSessionsError(null);
+    try {
+      const { data } = await api.get<unknown>('/auth/sessions');
+      setSessions(parseSessions(data));
+      setSessionsState('ready');
+    } catch (err) {
+      if (isUnavailable(err)) setSessionsState('unavailable');
+      else {
+        setSessionsError(errorText(err, t('offline')));
+        setSessionsState('error');
+      }
+    }
+  }, [api, t]);
+
+  useEffect(() => { void loadSessions(); }, [loadSessions]);
+
+  const confirm = (message: string, action: () => void) => {
+    Alert.alert(t('sessions'), message, [
+      { text: t('cancel'), style: 'cancel' },
+      { text: t('revokeSession'), style: 'destructive', onPress: action },
+    ]);
+  };
+
+  const revokeSession = (session: SessionRow) => {
+    confirm(session.current ? t('revokeCurrentConfirm') : t('revokeConfirm'), () => {
+      void (async () => {
+        setBusy(true); setNotice(null);
+        try {
+          await api.del(`/auth/sessions/${encodeURIComponent(session.id)}`);
+          if (session.current) { await signOut(); return; }
+          setNotice(t('sessionRevoked'));
+          await loadSessions();
+        } catch (err) { setNotice(errorText(err, t('offline'))); }
+        finally { setBusy(false); }
+      })();
+    });
+  };
+
+  const revokeOthers = () => {
+    confirm(t('revokeOthersConfirm'), () => {
+      void (async () => {
+        setBusy(true); setNotice(null);
+        try {
+          await api.post('/auth/sessions/revoke-others', {});
+          setNotice(t('sessionsRevokedOthers'));
+          await loadSessions();
+        } catch (err) { setNotice(errorText(err, t('offline'))); }
+        finally { setBusy(false); }
+      })();
+    });
+  };
+
+  const exportData = async () => {
+    setExporting(true); setNotice(null);
+    try {
+      const { data } = await api.get<unknown>('/auth/me/export');
+      await Share.share({
+        title: 'devpilot-data-export.json',
+        message: JSON.stringify(data, null, 2),
+      });
+    } catch (err) {
+      setNotice(isUnavailable(err) ? t('exportUnavailable')
+        : `${t('exportFailed')}: ${errorText(err, t('offline'))}`);
+    } finally { setExporting(false); }
+  };
 
   const setLang = async (lang: 'ar' | 'en') => {
     await updateSettings({ lang });
@@ -90,6 +193,42 @@ export default function Settings() {
         <Switch value={settings.biometric} onValueChange={(v) => void updateSettings({ biometric: v })}
           trackColor={{ true: colors.primary }} />
       </View>
+
+      <H2>{t('sessions')}</H2>
+      <Muted>{t('sessionsHint')}</Muted>
+      {sessionsState === 'loading' ? <Loading /> : null}
+      {sessionsState === 'unavailable' ? <Muted>{t('sessionsUnavailable')}</Muted> : null}
+      {sessionsState === 'error' ? (
+        <ErrorBox message={sessionsError ?? t('error')} onRetry={() => void loadSessions()} />
+      ) : null}
+      {sessionsState === 'ready' && sessions.length === 0 ? <Muted>{t('sessionsEmpty')}</Muted> : null}
+      {sessionsState === 'ready' ? sessions.map((session) => (
+        <Card key={session.id}>
+          <View style={styles.row}>
+            <Text style={{ color: colors.text, fontWeight: '700' }}>
+              {session.device ?? t('sessionUnknownDevice')}
+            </Text>
+            {session.current ? <Badge text={t('sessionCurrent')} /> : null}
+          </View>
+          {session.createdAt ? (
+            <Muted>{t('sessionStarted')}: {new Date(session.createdAt).toLocaleString()}</Muted>
+          ) : null}
+          {session.lastSeenAt ? (
+            <Muted>{t('sessionLastActive')}: {new Date(session.lastSeenAt).toLocaleString()}</Muted>
+          ) : null}
+          <Btn title={t('revokeSession')} tone="danger" disabled={busy}
+            onPress={() => revokeSession(session)} />
+        </Card>
+      )) : null}
+      {sessionsState === 'ready' && sessions.some((x) => !x.current) ? (
+        <Btn title={t('revokeOthers')} tone="ghost" disabled={busy} onPress={revokeOthers} />
+      ) : null}
+      <Btn title={t('refresh')} tone="ghost" disabled={busy} onPress={() => void loadSessions()} />
+
+      <H2>{t('exportData')}</H2>
+      <Muted>{t('exportHint')}</Muted>
+      <Btn title={exporting ? t('exporting') : t('exportBtn')} tone="ghost"
+        disabled={busy || exporting} onPress={() => void exportData()} />
 
       <H2>{t('deleteAccount')}</H2>
       {!deleteOpen ? (

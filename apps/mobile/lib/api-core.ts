@@ -110,7 +110,12 @@ export class ApiClient {
     try {
       let s = await this.session();
       let res = await this.raw(path, init, s?.token);
-      if (res.status === 401 && s?.refreshToken && !path.startsWith('/auth/')) {
+      // Refresh-retry on 401 for authenticated calls — including
+      // /auth/sessions, /auth/me/export, DELETE /auth/me (Phase 10).
+      // Credential endpoints themselves never retry (a 401 there is final).
+      const noRefresh = ['/auth/login', '/auth/register', '/auth/refresh', '/auth/logout', '/auth/mfa/']
+        .some((prefix) => path.startsWith(prefix));
+      if (res.status === 401 && s?.refreshToken && !noRefresh) {
         if (await this.refresh()) {
           s = await this.session();
           res = await this.raw(path, init, s?.token);

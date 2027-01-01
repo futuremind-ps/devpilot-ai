@@ -289,32 +289,32 @@ export default function BillingSection({ workspaceId, canManage }: Props) {
         <>
           <h3>{t('billing.createPlan')}</h3>
           <div className="form-grid">
-            <div><label>{t('billing.planName')}</label>
-              <input value={planForm.name} onChange={(e) => setPlanForm({ ...planForm, name: e.target.value })} /></div>
-            <div><label>{t('billing.slug')}</label>
-              <input value={planForm.slug} onChange={(e) => setPlanForm({ ...planForm, slug: e.target.value })} /></div>
-            <div><label>{t('billing.tierLabel')}</label>
-              <select value={planForm.tier} onChange={(e) => setPlanForm({ ...planForm, tier: e.target.value as Plan['tier'] })}>
+            <div><label htmlFor="billing-plan-name">{t('billing.planName')}</label>
+              <input id="billing-plan-name" value={planForm.name} onChange={(e) => setPlanForm({ ...planForm, name: e.target.value })} /></div>
+            <div><label htmlFor="billing-plan-slug">{t('billing.slug')}</label>
+              <input id="billing-plan-slug" value={planForm.slug} onChange={(e) => setPlanForm({ ...planForm, slug: e.target.value })} /></div>
+            <div><label htmlFor="billing-plan-tier">{t('billing.tierLabel')}</label>
+              <select id="billing-plan-tier" value={planForm.tier} onChange={(e) => setPlanForm({ ...planForm, tier: e.target.value as Plan['tier'] })}>
                 {TIERS.map((x) => <option key={x} value={x}>{t(`billing.tier.${x}`)}</option>)}
               </select></div>
-            <div><label>{t('billing.intervalLabel')}</label>
-              <select value={planForm.interval} onChange={(e) => setPlanForm({ ...planForm, interval: e.target.value as Plan['interval'] })}>
+            <div><label htmlFor="billing-plan-interval">{t('billing.intervalLabel')}</label>
+              <select id="billing-plan-interval" value={planForm.interval} onChange={(e) => setPlanForm({ ...planForm, interval: e.target.value as Plan['interval'] })}>
                 <option value="monthly">{t('billing.interval.monthly')}</option>
                 <option value="yearly">{t('billing.interval.yearly')}</option>
               </select></div>
-            <div><label>{t('billing.price')}</label>
-              <input type="number" min="0" step="any" value={planForm.price}
+            <div><label htmlFor="billing-plan-price">{t('billing.price')}</label>
+              <input id="billing-plan-price" type="number" min="0" step="any" value={planForm.price}
                 onChange={(e) => setPlanForm({ ...planForm, price: e.target.value })} /></div>
-            <div><label>{t('billing.currency')}</label>
-              <input value={planForm.currency} onChange={(e) => setPlanForm({ ...planForm, currency: e.target.value })} /></div>
-            <div><label>{t('billing.features')}</label>
-              <input value={planForm.features} onChange={(e) => setPlanForm({ ...planForm, features: e.target.value })} /></div>
+            <div><label htmlFor="billing-plan-currency">{t('billing.currency')}</label>
+              <input id="billing-plan-currency" value={planForm.currency} onChange={(e) => setPlanForm({ ...planForm, currency: e.target.value })} /></div>
+            <div><label htmlFor="billing-plan-features">{t('billing.features')}</label>
+              <input id="billing-plan-features" value={planForm.features} onChange={(e) => setPlanForm({ ...planForm, features: e.target.value })} /></div>
           </div>
           <h4>{t('billing.planLimits')}</h4>
           <div className="form-grid">
             {LIMIT_KEYS.map((k) => (
-              <div key={k}><label>{t(`billing.limits.${k}`)}</label>
-                <input type="number" min="0" value={planForm[k]}
+              <div key={k}><label htmlFor={`billing-plan-limit-${k}`}>{t(`billing.limits.${k}`)}</label>
+                <input id={`billing-plan-limit-${k}`} type="number" min="0" value={planForm[k]}
                   onChange={(e) => setPlanForm({ ...planForm, [k]: e.target.value })} /></div>
             ))}
           </div>

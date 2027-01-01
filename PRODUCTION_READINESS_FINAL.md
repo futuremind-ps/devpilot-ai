@@ -1,4 +1,33 @@
-# Production readiness — final (Phase 9)
+# Production readiness — final (Phase 10 update, 2027-01-01)
+
+## Phase 10 verdict
+
+> **Engineering Complete — External Integration & Deployment Validation
+> Pending.** (Equivalently: Staging Ready / Integration Pending — NOT
+> Production Ready, NOT deployed.)
+>
+> Phase 10 closed the remaining engineering gaps that do not need owner
+> accounts: controller split (13 controllers/238 routes), RLS by-id
+> lanes closed with strict production defaults and a DB-role boot guard,
+> real Passkeys/WebAuthn (501 removed), data export, GitHub installation
+> ownership binding, AI streaming/fallback/routing/hybrid wiring,
+> pgvector migration with backfill, Redis-shaped queues + worker,
+> object storage + files API, observability/metrics, admin
+> tickets/system, scanner execution, setup CLI, Docker/CI hardening.
+> Verified: npm test 193 pass + 8 env-gated skipped, typecheck clean,
+> web build 21 routes, mobile 7/7; audit now 76 Verified / 24 Not
+> Verified / 10 Partial / 8 Not Implemented / 5 Blocked of 123
+> (REQUIREMENTS_AUDIT_FINAL.md).
+>
+> What remains is not code: push Phase 10 + new CI job green, staging
+> host/domain, live credentials for email/OAuth/GitHub App/AI/Stripe/
+> push/Sentry, real-device passkey + push checks, backup rehearsal on
+> target, pen-test, legal terms. See OWNER_ACTIONS_ONLY.md and
+> STAGING_DEPLOYMENT_RUNBOOK.md. Phase 10 was local only — not pushed.
+
+---
+
+# Production readiness — final (Phase 9, historical)
 
 Finalized 2027-01-01 at the end of Phase 9, after all batches landed and
 REQUIREMENTS_AUDIT.md was reclassified.

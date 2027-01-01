@@ -129,9 +129,9 @@ export default function TaskFormModal({ initial, members, sprints, milestones, l
           </div>
         </div>
 
-        <label>{t('taskForm.labels')}</label>
+        <p className="muted" id="tf-labels-heading">{t('taskForm.labels')}</p>
         {labels.length === 0 && <p className="muted">{t('taskForm.noLabels')}</p>}
-        <div className="flex flex-wrap gap-x-5">
+        <div className="flex flex-wrap gap-x-5" role="group" aria-labelledby="tf-labels-heading">
           {labels.map((label) => (
             <label className="check-row" key={label.id}>
               <input

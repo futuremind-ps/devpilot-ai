@@ -11,6 +11,7 @@ import {
   type Sprint, type SprintStatus, type Task, type TaskFilters, type TaskStatus,
   type Workspace,
 } from '../../lib/types';
+import AccountSecuritySection from './components/AccountSecuritySection';
 import AiSection from './components/AiSection';
 import AutomationSection from './components/AutomationSection';
 import BillingSection from './components/BillingSection';
@@ -343,8 +344,9 @@ export default function Dashboard() {
   const detail = detailTask ? tasks.find((x) => x.id === detailTask.id) ?? detailTask : null;
 
   return (
-    <main className="wrap wrap-wide">
-      <nav className="nav">
+    <main className="wrap wrap-wide" id="main" tabIndex={-1}>
+      <a className="skip-link" href="#main">{t('marketing.nav.skip')}</a>
+      <nav className="nav" aria-label={t('dashboard.title')}>
         <Link className="logo" href="/">DevPilot <span>AI</span></Link>
         <span className="row">
           <span className="badge">API: {health}</span>
@@ -357,7 +359,7 @@ export default function Dashboard() {
               onRefresh={() => loadNotifications(workspaceId)}
             />
           )}
-          <button className="btn secondary" onClick={toggleLocale}>{t('common.toggleLanguage')}</button>
+          <button className="btn secondary" type="button" onClick={toggleLocale} lang={t('common.toggleLanguage') === 'English' ? 'en' : 'ar'}>{t('common.toggleLanguage')}</button>
           {user
             ? <button className="btn secondary" onClick={logout}>{t('common.logout')} ({user.name})</button>
             : <Link className="btn" href="/login">{t('common.login')}</Link>}
@@ -400,6 +402,8 @@ export default function Dashboard() {
             </div>
             {role === 'viewer' && workspaceId && <p className="muted">{t('dashboard.viewerReadOnly')}</p>}
           </section>
+
+          <AccountSecuritySection onCurrentSessionRevoked={logout} />
 
           <DeleteAccountSection onDeleted={logout} />
 
@@ -540,11 +544,11 @@ export default function Dashboard() {
 
           {workspaceId && !isClient && projectId && (
             <>
-              <div className="tabs" role="tablist">
-                <button className="btn secondary" role="tab" aria-pressed={tab === 'board'} onClick={() => setTab('board')}>
+              <div className="tabs" role="group" aria-label={t('dashboard.boardTab')}>
+                <button className="btn secondary" type="button" aria-pressed={tab === 'board'} onClick={() => setTab('board')}>
                   {t('dashboard.boardTab')}
                 </button>
-                <button className="btn secondary" role="tab" aria-pressed={tab === 'sprints'} onClick={() => setTab('sprints')}>
+                <button className="btn secondary" type="button" aria-pressed={tab === 'sprints'} onClick={() => setTab('sprints')}>
                   {t('dashboard.sprintsTab')}
                 </button>
               </div>

@@ -1,7 +1,11 @@
 import { HttpException, Injectable } from '@nestjs/common';
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { hasPermission, type AppNotification, type Label, type Milestone, type MilestoneStatus, type NotificationType, type Integration, type Project, type ProjectStatus, type PublicUser, type RepoProvider, type Repository, type Sprint, type SprintStatus, type Task, type TaskComment, type TaskDependency, type TaskPriority, type TaskStatus, type WorkspaceRole } from '@devpilot/shared';
-import { InMemoryStore, type AuthTokenPurpose, type InvitationRecord, type OAuthProviderName, type PushDeviceRecord, type PushPlatform, type SessionRecord, type Store, type UserRecord, type WebhookEventRecord } from './store';
+import { InMemoryStore, type AuthTokenPurpose, type InvitationRecord, type OAuthProviderName, type PasskeyCredentialRecord, type PushDeviceRecord, type PushPlatform, type SessionRecord, type Store, type UserRecord, type WebhookEventRecord } from './store';
+import {
+  PasskeyError, b64url, fromB64url, newChallenge, parseClientData,
+  verifyAssertion, verifyRegistration, webAuthnConfig, type WebAuthnConfig,
+} from './passkeys';
 import { clientFor, GitHubClient, GitLabClient, SourceControlError } from './source-control-client';
 import { PrismaStore, enterTenantContext, getTenantContext, runWithSystemContext, runWithTenantContext } from './prisma-store';
 import { AiService } from './ai-service';
@@ -1183,7 +1187,11 @@ export class DevPilotService {
       recoveryCodesRemaining: codes.filter((c) => !c.usedAt).length,
       emailVerified: Boolean(user.emailVerifiedAt), emailVerifiedAt: user.emailVerifiedAt ?? null,
       oauthProviders: oauth.map((a) => a.provider),
-      passkeys: { implemented: false, status: 'partial' },
+      passkeys: {
+        implemented: true,
+        status: this.passkeysStatus().status,
+        count: (await this.store.listPasskeyCredentials(user.id)).length,
+      },
     };
   }
 
@@ -1509,15 +1517,335 @@ export class DevPilotService {
     };
   }
 
-  // --- Passkeys/WebAuthn: PARTIAL (data model only, no verification yet)
-  passkeysStatus() {
+  // --- Passkeys/WebAuthn (Phase 10, docs/phase10-passkeys.md)
+  // Verification is real (node:crypto, attestation "none", ES256/RS256 —
+  // see passkeys.ts). Challenges are random, 5-minute TTL, atomically
+  // consumed exactly once, and bound to user + purpose. Registration/list/
+  // delete run under the caller's { userId } RLS context (requireUser);
+  // pre-auth login runs on the explicit system lane like password login.
+  private static readonly PASSKEY_CHALLENGE_TTL_MS = 5 * 60_000;
+  private static readonly PASSKEY_MAX_PER_USER = 20;
+
+  private passkeyConfig(): WebAuthnConfig {
+    try { return webAuthnConfig(); } catch (err) {
+      if (err instanceof PasskeyError) return fail(err.status, err.code, err.message);
+      throw err;
+    }
+  }
+  private passkeyFail(err: unknown): never {
+    if (err instanceof PasskeyError) return fail(err.status, err.code, err.message);
+    throw err;
+  }
+  private publicPasskey(c: PasskeyCredentialRecord) {
+    // Metadata only: the stored public key never leaves the server.
     return {
-      implemented: false, status: 'partial',
-      detail: 'WebAuthn credential/challenge tables exist (schema + migration) but registration/assertion verification is not implemented yet; no passkey login is available.',
+      id: c.id, name: c.name ?? c.deviceName ?? 'Passkey', credentialId: c.credentialId,
+      transports: c.transports ?? [], deviceType: c.deviceType, backedUp: c.backedUp,
+      backupEligible: c.backupEligible, aaguid: c.aaguid,
+      publicKeyAlgorithm: c.publicKeyAlgorithm,
+      createdAt: c.createdAt, lastUsedAt: c.lastUsedAt,
     };
   }
-  passkeysNotImplemented(): never {
-    return fail(501, 'passkeys_not_implemented', 'Passkeys/WebAuthn verification is not implemented yet (data model only)');
+  private passkeyName(body: Record<string, unknown>): string | null {
+    if (body?.name === undefined || body?.name === null || body?.name === '') return null;
+    if (typeof body.name !== 'string' || body.name.trim().length > 80) {
+      fail(400, 'validation', 'name must be a string (max 80 chars)');
+    }
+    return (body.name as string).trim();
+  }
+  private credentialBody(body: Record<string, unknown>): Record<string, unknown> {
+    const credential = body?.credential;
+    if (!credential || typeof credential !== 'object' || Array.isArray(credential)) {
+      fail(400, 'validation', 'credential (Registration/AuthenticationResponseJSON) is required');
+    }
+    return credential as Record<string, unknown>;
+  }
+  /** Extract the issued challenge from clientDataJSON so it can be consumed
+   *  atomically BEFORE signature verification (a failed attempt burns it). */
+  private challengeFromCredential(credential: Record<string, unknown>): string {
+    try {
+      const response = (credential.response ?? {}) as Record<string, unknown>;
+      return parseClientData(fromB64url(response.clientDataJSON, 'response.clientDataJSON')).challenge;
+    } catch (err) { return this.passkeyFail(err); }
+  }
+  private async issuePasskeyChallenge(userId: string | null, purpose: 'registration' | 'authentication') {
+    await this.store.prunePasskeyChallenges(now());
+    const challenge = newChallenge();
+    await this.store.createPasskeyChallenge({
+      id: randomUUID(), userId, challenge, purpose, credentialId: null,
+      expiresAt: new Date(Date.now() + DevPilotService.PASSKEY_CHALLENGE_TTL_MS).toISOString(),
+      usedAt: null, createdAt: now(),
+    });
+    return challenge;
+  }
+
+  passkeysStatus() {
+    try {
+      const cfg = webAuthnConfig();
+      return {
+        implemented: true, configured: true, status: 'available', rpId: cfg.rpId,
+        detail: 'Passkey registration and login are available (attestation "none", ES256/RS256).',
+      };
+    } catch (err) {
+      if (err instanceof PasskeyError) {
+        return { implemented: true, configured: false, status: 'not_configured', detail: err.message };
+      }
+      throw err;
+    }
+  }
+
+  async passkeyRegisterOptions(user: UserRecord, body: Record<string, unknown>) {
+    const cfg = this.passkeyConfig();
+    this.passkeyName(body ?? {}); // validate early; the name rides verify too
+    const existing = await this.store.listPasskeyCredentials(user.id);
+    if (existing.length >= DevPilotService.PASSKEY_MAX_PER_USER) {
+      fail(409, 'passkey_limit', `at most ${DevPilotService.PASSKEY_MAX_PER_USER} passkeys per account`);
+    }
+    const challenge = await this.issuePasskeyChallenge(user.id, 'registration');
+    return {
+      options: {
+        rp: { id: cfg.rpId, name: cfg.rpName },
+        user: { id: b64url(Buffer.from(user.id, 'utf8')), name: user.email, displayName: user.name },
+        challenge,
+        pubKeyCredParams: [
+          { type: 'public-key', alg: -7 },   // ES256
+          { type: 'public-key', alg: -257 }, // RS256
+        ],
+        timeout: DevPilotService.PASSKEY_CHALLENGE_TTL_MS,
+        attestation: 'none',
+        authenticatorSelection: {
+          residentKey: 'preferred', requireResidentKey: false, userVerification: 'required',
+        },
+        excludeCredentials: existing.map((c) => ({
+          id: c.credentialId, type: 'public-key', transports: c.transports ?? undefined,
+        })),
+      },
+    };
+  }
+
+  async passkeyRegisterVerify(user: UserRecord, body: Record<string, unknown>) {
+    const cfg = this.passkeyConfig();
+    const name = this.passkeyName(body ?? {});
+    const credential = this.credentialBody(body ?? {});
+    const challenge = this.challengeFromCredential(credential);
+    const consumed = await this.store.consumePasskeyChallenge(
+      challenge, 'registration', user.id, false, now());
+    if (!consumed) {
+      fail(400, 'passkey_challenge_invalid', 'challenge is unknown, expired, already used, or bound to another user/purpose');
+    }
+    let verified;
+    try { verified = verifyRegistration(credential, challenge, cfg); } catch (err) { return this.passkeyFail(err); }
+    // Global credentialId uniqueness spans users; RLS would hide another
+    // user's row under this caller's context, so the existence check is a
+    // narrow system-lane lookup that exposes nothing but the conflict.
+    const clash = await runWithSystemContext(
+      () => this.store.findPasskeyCredentialByCredentialId(verified!.credentialId));
+    if (clash) fail(409, 'passkey_already_registered', 'this passkey is already registered');
+    const record: PasskeyCredentialRecord = {
+      id: randomUUID(), userId: user.id, credentialId: verified!.credentialId,
+      publicKey: verified!.publicKey, counter: verified!.counter,
+      transports: verified!.transports.length ? verified!.transports : null,
+      name: name ?? 'Passkey', deviceName: null, aaguid: verified!.aaguid,
+      deviceType: verified!.deviceType, backedUp: verified!.backedUp,
+      backupEligible: verified!.backupEligible, publicKeyAlgorithm: verified!.algorithm,
+      lastUsedAt: null, createdAt: now(), updatedAt: now(),
+    };
+    try {
+      await this.store.createPasskeyCredential(record);
+    } catch (err) {
+      // Lost a registration race on the unique credentialId.
+      const raced = await runWithSystemContext(
+        () => this.store.findPasskeyCredentialByCredentialId(record.credentialId));
+      if (raced) fail(409, 'passkey_already_registered', 'this passkey is already registered');
+      throw err;
+    }
+    await this.audit(null, user.id, 'auth.passkey_registered', 'passkey', record.id, {
+      name: record.name, deviceType: record.deviceType, backedUp: record.backedUp,
+      algorithm: record.publicKeyAlgorithm,
+    });
+    return { passkey: this.publicPasskey(record) };
+  }
+
+  async passkeyList(user: UserRecord) {
+    const rows = await this.store.listPasskeyCredentials(user.id);
+    return { passkeys: rows.map((c) => this.publicPasskey(c)) };
+  }
+
+  async passkeyDelete(user: UserRecord, id: string) {
+    const deleted = await this.store.deletePasskeyCredential(user.id, id);
+    if (!deleted) fail(404, 'not_found', 'passkey not found');
+    await this.audit(null, user.id, 'auth.passkey_revoked', 'passkey', id, {});
+    return { deleted: true, id };
+  }
+
+  /** Pre-auth: email narrows allowCredentials when it matches an account;
+   *  unknown/absent email still returns discoverable-credential options with
+   *  an unbound challenge, so the response does not enumerate accounts. */
+  async passkeyLoginOptions(body: Record<string, unknown>) {
+    const cfg = this.passkeyConfig();
+    return runWithSystemContext(async () => {
+      const emailRaw = body?.email;
+      const user = isEmail(emailRaw)
+        ? await this.store.findUserByEmail((emailRaw as string).toLowerCase())
+        : undefined;
+      const credentials = user && !user.deletedAt
+        ? await this.store.listPasskeyCredentials(user.id)
+        : [];
+      const challenge = await this.issuePasskeyChallenge(
+        credentials.length ? user!.id : null, 'authentication');
+      return {
+        options: {
+          challenge, rpId: cfg.rpId,
+          timeout: DevPilotService.PASSKEY_CHALLENGE_TTL_MS,
+          userVerification: 'required',
+          allowCredentials: credentials.map((c) => ({
+            id: c.credentialId, type: 'public-key', transports: c.transports ?? undefined,
+          })),
+        },
+      };
+    });
+  }
+
+  async passkeyLoginVerify(body: Record<string, unknown>, ctx: AuthContext = {}): Promise<AuthHttpResult> {
+    const cfg = this.passkeyConfig();
+    return runWithSystemContext(async () => {
+      const credential = this.credentialBody(body ?? {});
+      const credentialId = typeof credential.id === 'string' ? credential.id
+        : typeof credential.rawId === 'string' ? credential.rawId : '';
+      this.rateLimit(`passkey-login:${ctx.ipAddress ?? 'unknown'}:${credentialId.slice(0, 32)}`);
+      const stored = credentialId
+        ? await this.store.findPasskeyCredentialByCredentialId(credentialId)
+        : undefined;
+      if (!stored) fail(401, 'passkey_not_recognized', 'this passkey is not registered');
+      const challenge = this.challengeFromCredential(credential);
+      const consumed = await this.store.consumePasskeyChallenge(
+        challenge, 'authentication', stored!.userId, true, now());
+      if (!consumed) {
+        fail(400, 'passkey_challenge_invalid', 'challenge is unknown, expired, already used, or bound to another user/purpose');
+      }
+      let assertion;
+      try {
+        assertion = verifyAssertion(credential, challenge, {
+          credentialId: stored!.credentialId, publicKey: stored!.publicKey,
+          algorithm: stored!.publicKeyAlgorithm, counter: stored!.counter,
+        }, cfg);
+      } catch (err) {
+        await this.audit(null, stored!.userId, 'auth.passkey_login_failed', 'passkey', stored!.id, {
+          code: err instanceof PasskeyError ? err.code : 'error',
+        });
+        return this.passkeyFail(err);
+      }
+      const response = (credential.response ?? {}) as Record<string, unknown>;
+      if (typeof response.userHandle === 'string' && response.userHandle) {
+        let handle = '';
+        try { handle = fromB64url(response.userHandle, 'response.userHandle').toString('utf8'); }
+        catch (err) { return this.passkeyFail(err); }
+        if (handle !== stored!.userId) fail(401, 'passkey_not_recognized', 'this passkey is not registered');
+      }
+      // Counter compare-and-swap: a cloned/replayed assertion racing this
+      // one loses here even if both passed the counter check above.
+      const updated = await this.store.updatePasskeyCredentialUse(
+        stored!.id, stored!.counter, assertion!.counter, assertion!.backedUp, now());
+      if (!updated) fail(401, 'passkey_counter_replay', 'signature counter did not increase (possible cloned authenticator)');
+      const user = await this.store.findUserById(stored!.userId);
+      if (!user || user.deletedAt) fail(401, 'passkey_not_recognized', 'this passkey is not registered');
+      if (user!.lockedUntil && new Date(user!.lockedUntil).getTime() > Date.now()) {
+        await this.recordLogin(user!, user!.email, false, 'account_locked', ctx, false);
+        fail(429, 'account_locked', 'account temporarily locked after repeated failed logins');
+      }
+      await this.audit(null, user!.id, 'auth.passkey_login', 'passkey', stored!.id, {
+        deviceType: stored!.deviceType, backedUp: assertion!.backedUp,
+      });
+      // User verification was required and checked, so the passkey is
+      // possession + biometric/PIN: no separate TOTP step (unlike OAuth).
+      return this.completeLogin(user!, user!.email, 'passkey', ctx);
+    });
+  }
+
+  /**
+   * GET /auth/me/export (Phase 10): the caller's own personal data as one
+   * JSON document. Contract (docs/phase10-web-mobile.md) is a plain
+   * authenticated GET — no password re-entry — so the access token is the
+   * gate, the export is audit-logged, and every section is scoped to the
+   * caller: personal tables by userId, workspace sections by binding each
+   * membership's tenant context in turn. Secrets never leave: no password/
+   * TOTP/recovery hashes, no session or push tokens, no passkey public keys.
+   */
+  async exportMyData(user: UserRecord) {
+    this.rateLimit(`data-export:${user.id}`);
+    const memberships = await this.store.listWorkspacesForUser(user.id);
+    const sessions = await this.store.listSessions(user.id);
+    const loginEvents = await this.store.listLoginEvents(user.id, 500);
+    const passkeys = await this.store.listPasskeyCredentials(user.id);
+    const devices = await this.store.listPushDevices(user.id);
+    const oauth = await this.store.listOAuthAccounts(user.id);
+    const recoveryCodes = await this.store.listRecoveryCodes(user.id);
+    const notifications: unknown[] = [];
+    const aiConversations: unknown[] = [];
+    for (const { workspace } of memberships) {
+      const ctx = { workspaceId: workspace.id, userId: user.id };
+      const wsNotifications = await runWithTenantContext(ctx,
+        () => this.store.listNotifications(user.id, workspace.id, false));
+      notifications.push(...wsNotifications.filter((n) => n.userId === user.id));
+      const conversations = await runWithTenantContext(ctx,
+        () => this.store.listAiConversations(workspace.id, user.id));
+      for (const conversation of conversations.filter((c) => c.userId === user.id)) {
+        const messages = await runWithTenantContext(ctx,
+          () => this.store.listAiMessages(conversation.id));
+        aiConversations.push({
+          ...conversation,
+          messages: messages.map((m) => ({
+            id: m.id, role: m.role, content: m.content, createdAt: m.createdAt,
+          })),
+        });
+      }
+    }
+    enterTenantContext({ userId: user.id });
+    const result = {
+      format: 'devpilot-data-export', version: 1, exportedAt: now(),
+      profile: { ...publicUser(user), lastLoginAt: user.lastLoginAt ?? null },
+      memberships: memberships.map(({ workspace, role }) => ({
+        workspace: {
+          id: workspace.id, name: workspace.name, slug: workspace.slug,
+          ownerId: workspace.ownerId, createdAt: workspace.createdAt,
+        },
+        role,
+      })),
+      sessions: sessions.map((s) => ({
+        id: s.id, userAgent: s.userAgent ?? null, ipAddress: s.ipAddress ?? null,
+        createdAt: s.createdAt, lastUsedAt: s.lastUsedAt ?? null, expiresAt: s.expiresAt,
+        revokedAt: s.revokedAt, rotatedAt: s.rotatedAt,
+      })),
+      loginHistory: loginEvents.map((e) => ({
+        id: e.id, success: e.success, reason: e.reason, ipAddress: e.ipAddress,
+        userAgent: e.userAgent, suspicious: e.suspicious, createdAt: e.createdAt,
+      })),
+      passkeys: passkeys.map((c) => this.publicPasskey(c)),
+      notifications,
+      aiConversations,
+      devices: devices.map((d) => this.publicPushDevice(d)),
+      oauthAccounts: oauth.map((a) => ({
+        provider: a.provider, providerAccountId: a.providerAccountId,
+        email: a.email, createdAt: a.createdAt, updatedAt: a.updatedAt,
+      })),
+      security: {
+        emailVerified: Boolean(user.emailVerifiedAt),
+        emailVerifiedAt: user.emailVerifiedAt ?? null,
+        totpEnabled: Boolean(user.totpEnabledAt),
+        recoveryCodesRemaining: recoveryCodes.filter((c) => !c.usedAt).length,
+      },
+      limits: {
+        loginHistory: 'most recent 500 events',
+        notifications: 'most recent 100 per workspace',
+        aiConversations: 'most recent 50 per workspace, 200 messages each',
+      },
+    };
+    await this.audit(null, user.id, 'auth.data_exported', 'user', user.id, {
+      memberships: result.memberships.length, sessions: result.sessions.length,
+      passkeys: result.passkeys.length, notifications: notifications.length,
+      aiConversations: aiConversations.length,
+    });
+    return result;
   }
 
   /** CSRF token bound to the refresh session: HMAC over the token hash, so

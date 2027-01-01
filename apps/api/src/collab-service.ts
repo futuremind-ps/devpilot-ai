@@ -7,6 +7,7 @@ import type {
 } from '@devpilot/shared';
 import { emitAutomationEvent, registerAutomationHandler } from './automation-engine';
 import type { BusinessRecord, Store, UserRecord } from './store';
+import { getTenantContext, runWithSystemContext, runWithTenantContext } from './prisma-store';
 
 function fail(status: number, code: string, message: string): never {
   throw new HttpException({ error: { code, message } }, status);
@@ -120,16 +121,24 @@ export class CollabService {
   private put(kind: 'channel' | 'message' | 'messageReaction' | 'automation' | 'automationExecution', record: object) {
     return this.store.putBusinessEntity(kind, record as BusinessRecord);
   }
+  // Phase 10 RLS lane: these three by-id record loads are ONLY used to
+  // discover the entity's workspace before the gate (channelFor /
+  // messageFor / deleteChannel / ruleFor), so they run on the explicit
+  // system lane; the gate immediately after binds the tenant context and
+  // 404s non-members (and invisible private channels) before exposure.
   private async getChannelRecord(id: string): Promise<Channel | undefined> {
-    return (await this.store.getBusinessEntity('channel', id)) as unknown as Channel | undefined;
+    return runWithSystemContext(async () =>
+      (await this.store.getBusinessEntity('channel', id)) as unknown as Channel | undefined);
   }
   private async getMessageRecord(id: string): Promise<ChatMessage | undefined> {
-    const m = (await this.store.getBusinessEntity('message', id)) as unknown as ChatMessage | undefined;
+    const m = await runWithSystemContext(async () =>
+      (await this.store.getBusinessEntity('message', id)) as unknown as ChatMessage | undefined);
     if (m) delete m.reactions; // reactions are separate records, never stored on the message
     return m;
   }
   private async getRuleRecord(id: string): Promise<AutomationRule | undefined> {
-    return (await this.store.getBusinessEntity('automation', id)) as unknown as AutomationRule | undefined;
+    return runWithSystemContext(async () =>
+      (await this.store.getBusinessEntity('automation', id)) as unknown as AutomationRule | undefined);
   }
   private async listChannelsRaw(workspaceId: string): Promise<Channel[]> {
     return (await this.store.listBusinessEntities('channel', workspaceId)) as unknown as Channel[];
@@ -366,7 +375,9 @@ export class CollabService {
     if (existing) {
       return { channel: this.enrichChannel(existing, members.length, await this.listMessagesRaw(workspaceId)), reused: true };
     }
-    const target = await this.store.findUserById(targetId);
+    // Co-member display name (target validated as a workspace member
+    // above; User is self-only under RLS) — narrow system lane, name use.
+    const target = await runWithSystemContext(() => this.store.findUserById(targetId));
     const ts = now();
     const channel: Channel = {
       id: randomUUID(), workspaceId, projectId: null,
@@ -409,7 +420,9 @@ export class CollabService {
     );
     if (emails.size) {
       for (const member of await this.store.listMembers(workspaceId)) {
-        const memberUser = await this.store.findUserById(member.userId);
+        // Member email match for @mentions: ids come from this tenant's
+        // member list after the chat gate; User is self-only under RLS.
+        const memberUser = await runWithSystemContext(() => this.store.findUserById(member.userId));
         if (memberUser && emails.has(memberUser.email.toLowerCase())) mentioned.add(member.userId);
       }
     }
@@ -766,6 +779,24 @@ export class CollabService {
    * (the rule simply did not match).
    */
   async runAutomations(
+    workspaceId: string, triggerType: string,
+    payload: Record<string, unknown>, depth = 0,
+  ): Promise<void> {
+    // Phase 10 RLS lane: automation evaluation is workspace-scoped by
+    // construction (rules/actions are validated against this workspace),
+    // so bind that tenant explicitly instead of inheriting whatever lane
+    // the emitter ran on (request tenant, webhook/monitor system lane, or
+    // — for a future scheduler — no context at all, which strict mode
+    // would deny). The emitter's userId is preserved only when it already
+    // belongs to this same workspace context.
+    const inherited = getTenantContext();
+    const userId = inherited && !inherited.bypass && inherited.workspaceId === workspaceId
+      ? inherited.userId : undefined;
+    return runWithTenantContext({ workspaceId, userId }, () =>
+      this.runAutomationsInner(workspaceId, triggerType, payload, depth));
+  }
+
+  private async runAutomationsInner(
     workspaceId: string, triggerType: string,
     payload: Record<string, unknown>, depth = 0,
   ): Promise<void> {

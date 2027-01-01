@@ -1,6 +1,6 @@
 import { Module } from '@nestjs/common';
-import { DevPilotController } from './devpilot.controller';
+import { DOMAIN_CONTROLLERS } from './controllers';
 import { DevPilotService } from './devpilot.service';
 
-@Module({ controllers: [DevPilotController], providers: [DevPilotService] })
+@Module({ controllers: DOMAIN_CONTROLLERS, providers: [DevPilotService] })
 export class AppModule {}

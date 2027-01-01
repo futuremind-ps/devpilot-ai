@@ -9,14 +9,15 @@
 // and must return 404 (not 403) for non-members. See
 // docs/adr/0002-tenant-isolation.md.
 //
-// pgvector: DocumentChunk.embedding is Json here so `prisma validate`
-// passes without the vector extension installed. The production migration
-// must add the real column with raw SQL:
-//   CREATE EXTENSION IF NOT EXISTS vector;
-//   ALTER TABLE "DocumentChunk" ADD COLUMN "embeddingVector" vector(1536);
-//   CREATE INDEX ... USING ivfflat ("embeddingVector" vector_cosine_ops);
-// then switch the field to Unsupported("vector(1536)")? once the extension
-// is present in every environment. Do not ship similarity search on Json.
+// pgvector (Phase 10): embeddings live in ChunkEmbedding, one row per
+// (chunkId, embeddingModel), in dimension-typed vector columns
+// (256/768/1024/1536) each with its own partial HNSW cosine index — a
+// dimensionless `vector` column cannot carry an HNSW index, and one fixed
+// dimension cannot serve BYOK models of different sizes. The legacy
+// DocumentChunk.embedding Json column is kept (backfilled, never dropped
+// in Phase 10); similarity search must use ChunkEmbedding via raw SQL
+// (Unsupported fields are excluded from the Prisma client), never Json.
+// See docs/phase10-schema.md.
 
 generator client {
   provider = "prisma-client-js"
@@ -300,6 +301,44 @@ enum PushPlatform {
   WEB
 }
 
+// Phase 10 enums.
+enum GithubAccountType {
+  USER
+  ORGANIZATION
+}
+
+enum GithubInstallationStatus {
+  ACTIVE
+  SUSPENDED
+  REMOVED
+}
+
+enum StorageProvider {
+  LOCAL
+  S3
+  R2
+  MINIO
+}
+
+enum FileScanStatus {
+  PENDING
+  CLEAN
+  INFECTED
+  FAILED
+  SKIPPED
+}
+
+enum TicketMessageVisibility {
+  PUBLIC
+  INTERNAL
+}
+
+enum TicketAuthorType {
+  USER
+  ADMIN
+  SYSTEM
+}
+
 // ------------------------------------------------------- identity & tenancy
 
 model User {
@@ -328,33 +367,36 @@ model User {
   createdAt        DateTime  @default(now())
   updatedAt        DateTime  @updatedAt
 
-  sessions            Session[]
-  pushDevices         PushDevice[]
-  oauthAccounts       OAuthAccount[]
-  authTokens          AuthToken[]
-  loginEvents         LoginEvent[]
-  recoveryCodes       RecoveryCode[]
-  authDeliveryLogs    AuthDeliveryLog[]
-  webAuthnCredentials WebAuthnCredential[]
-  webAuthnChallenges  WebAuthnChallenge[]
-  ownedWorkspaces     Workspace[]          @relation("WorkspaceOwner")
-  workspaceMembers    WorkspaceMember[]
-  invitationsSent     Invitation[]         @relation("InvitationInviter")
-  teamMembers         TeamMember[]
-  projectMembers      ProjectMember[]
-  assignedTasks       Task[]               @relation("TaskAssignee")
-  createdTasks        Task[]               @relation("TaskCreator")
-  taskComments        TaskComment[]
-  aiConversations     AiConversation[]
-  channelMembers      ChannelMember[]
-  messages            Message[]
-  notifications       Notification[]
-  auditLogs           AuditLog[]
-  assignedIncidents   Incident[]           @relation("IncidentAssignee")
-  ownedLeads          Lead[]               @relation("LeadOwner")
-  ownedOpportunities  Opportunity[]        @relation("OpportunityOwner")
-  requestedTickets    SupportTicket[]      @relation("TicketRequester")
-  assignedTickets     SupportTicket[]      @relation("TicketAssignee")
+  sessions                  Session[]
+  pushDevices               PushDevice[]
+  oauthAccounts             OAuthAccount[]
+  authTokens                AuthToken[]
+  loginEvents               LoginEvent[]
+  recoveryCodes             RecoveryCode[]
+  authDeliveryLogs          AuthDeliveryLog[]
+  webAuthnCredentials       WebAuthnCredential[]
+  webAuthnChallenges        WebAuthnChallenge[]
+  ownedWorkspaces           Workspace[]            @relation("WorkspaceOwner")
+  workspaceMembers          WorkspaceMember[]
+  invitationsSent           Invitation[]           @relation("InvitationInviter")
+  teamMembers               TeamMember[]
+  projectMembers            ProjectMember[]
+  assignedTasks             Task[]                 @relation("TaskAssignee")
+  createdTasks              Task[]                 @relation("TaskCreator")
+  taskComments              TaskComment[]
+  aiConversations           AiConversation[]
+  channelMembers            ChannelMember[]
+  messages                  Message[]
+  notifications             Notification[]
+  auditLogs                 AuditLog[]
+  assignedIncidents         Incident[]             @relation("IncidentAssignee")
+  ownedLeads                Lead[]                 @relation("LeadOwner")
+  ownedOpportunities        Opportunity[]          @relation("OpportunityOwner")
+  requestedTickets          SupportTicket[]        @relation("TicketRequester")
+  assignedTickets           SupportTicket[]        @relation("TicketAssignee")
+  ticketMessages            SupportTicketMessage[] @relation("TicketMessageAuthor")
+  linkedGithubInstallations GithubInstallation[]   @relation("GithubInstallationLinker")
+  uploadedFiles             StoredFile[]           @relation("StoredFileUploader")
 
   @@index([deletedAt])
 }
@@ -447,36 +489,61 @@ model AuthDeliveryLog {
   @@index([userId, createdAt])
 }
 
-// Phase 9 PARTIAL: Passkeys/WebAuthn data model only. Registration/assertion
-// verification is NOT implemented yet (no WebAuthn library adopted); the API
-// returns 501 passkeys_not_implemented. These tables reserve the credential
-// + challenge shape so the follow-up needs no schema redesign.
+// Passkeys/WebAuthn credential + challenge model (Phase 9 shape, Phase 10
+// fields). Registration/assertion verification is wired in the Phase 10
+// code wave; this schema is the contract it must use.
+// credentialId/publicKey are base64url strings as produced by the WebAuthn
+// library (credentialId = rawId, publicKey = COSE public key bytes).
+// transports is a JSON array string, e.g. '["internal","hybrid"]'.
+// deviceType is the authenticator-reported 'singleDevice' | 'multiDevice'.
+// counter is the signature counter (clone detection); update it on every
+// successful assertion and reject a non-increasing non-zero counter.
 model WebAuthnCredential {
-  id           String    @id @default(cuid())
-  userId       String
-  user         User      @relation(fields: [userId], references: [id], onDelete: Cascade)
-  credentialId String    @unique
-  publicKey    String
-  counter      Int       @default(0)
-  transports   String?
-  deviceName   String?
-  lastUsedAt   DateTime?
-  createdAt    DateTime  @default(now())
-  updatedAt    DateTime  @updatedAt
+  id                 String    @id @default(cuid())
+  userId             String
+  user               User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  credentialId       String    @unique
+  publicKey          String
+  counter            Int       @default(0)
+  transports         String?
+  // User-facing label shown in passkey management UI. deviceName is the
+  // Phase 9 legacy field; new code writes name and falls back to deviceName.
+  name               String?
+  deviceName         String?
+  aaguid             String?
+  deviceType         String?
+  backedUp           Boolean   @default(false)
+  backupEligible     Boolean   @default(false)
+  publicKeyAlgorithm Int?
+  lastUsedAt         DateTime?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
 
   @@index([userId])
+  @@index([userId, createdAt])
 }
 
+// Short-lived WebAuthn challenges (registration + authentication).
+// purpose is 'registration' | 'authentication' (validated in the service).
+// userId is null for discoverable-credential (usernameless) login; those
+// rows are only reachable on the RLS system/bypass lane (pre-auth), same
+// as other pre-auth lookups. Consume atomically: set usedAt in the same
+// UPDATE that checks usedAt IS NULL AND expiresAt > now(); a periodic job
+// deletes expired rows. The challenge value itself is not a secret (it is
+// sent to the authenticator), so it is stored as-is, unlike auth tokens.
 model WebAuthnChallenge {
-  id        String   @id @default(cuid())
-  userId    String?
-  user      User?    @relation(fields: [userId], references: [id], onDelete: Cascade)
-  challenge String   @unique
-  purpose   String
-  expiresAt DateTime
-  createdAt DateTime @default(now())
+  id           String    @id @default(cuid())
+  userId       String?
+  user         User?     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  challenge    String    @unique
+  purpose      String
+  credentialId String?
+  expiresAt    DateTime
+  usedAt       DateTime?
+  createdAt    DateTime  @default(now())
 
   @@index([expiresAt])
+  @@index([userId, purpose])
 }
 
 // Phase 7 (mobile): Expo push tokens registered per user. The token is
@@ -531,67 +598,71 @@ model Workspace {
   createdAt   DateTime  @default(now())
   updatedAt   DateTime  @updatedAt
 
-  members              WorkspaceMember[]
-  invitations          Invitation[]
-  roles                Role[]
-  teams                Team[]
-  teamMembers          TeamMember[]
-  projects             Project[]
-  projectMembers       ProjectMember[]
-  milestones           Milestone[]
-  sprints              Sprint[]
-  tasks                Task[]
-  taskDependencies     TaskDependency[]
-  taskComments         TaskComment[]
-  taskLabels           TaskLabel[]
-  integrations         Integration[]
-  repositories         Repository[]
-  pullRequests         PullRequest[]
-  webhookEvents        WebhookEvent[]
-  repositoryBranches   RepositoryBranch[]
-  repositoryCommits    RepositoryCommit[]
-  repositoryIssues     RepositoryIssue[]
-  repositoryReleases   RepositoryRelease[]
-  checkRuns            CheckRun[]
-  commitTaskLinks      CommitTaskLink[]
-  aiProviders          AiProvider[]
-  aiProjectDrafts      AiProjectDraft[]
-  aiConversations      AiConversation[]
-  aiMessages           AiMessage[]
-  aiUsageLogs          AiUsageLog[]
-  aiCodeReviews        AiCodeReview[]
-  aiReviewFindings     AiReviewFinding[]
-  knowledgeBases       KnowledgeBase[]
-  documents            Document[]
-  documentChunks       DocumentChunk[]
-  securityScans        SecurityScan[]
-  vulnerabilities      Vulnerability[]
-  auditLogs            AuditLog[]
-  apiMonitors          ApiMonitor[]
-  monitorChecks        MonitorCheck[]
-  incidents            Incident[]
-  channels             Channel[]
-  channelMembers       ChannelMember[]
-  messages             Message[]
-  notifications        Notification[]
-  clients              Client[]
-  leads                Lead[]
-  opportunities        Opportunity[]
-  proposals            Proposal[]
-  invoices             Invoice[]
-  invoiceItems         InvoiceItem[]
-  subscriptions        Subscription[]
-  usageRecords         UsageRecord[]
-  automationWorkflows  AutomationWorkflow[]
-  automationExecutions AutomationExecution[]
-  featureFlags         FeatureFlag[]
-  supportTickets       SupportTicket[]
-  contacts             Contact[]
-  followUps            FollowUp[]
-  subscriptionPlans    SubscriptionPlan[]
-  coupons              Coupon[]
-  payments             Payment[]
-  messageReactions     MessageReaction[]
+  members               WorkspaceMember[]
+  invitations           Invitation[]
+  roles                 Role[]
+  teams                 Team[]
+  teamMembers           TeamMember[]
+  projects              Project[]
+  projectMembers        ProjectMember[]
+  milestones            Milestone[]
+  sprints               Sprint[]
+  tasks                 Task[]
+  taskDependencies      TaskDependency[]
+  taskComments          TaskComment[]
+  taskLabels            TaskLabel[]
+  integrations          Integration[]
+  repositories          Repository[]
+  pullRequests          PullRequest[]
+  webhookEvents         WebhookEvent[]
+  repositoryBranches    RepositoryBranch[]
+  repositoryCommits     RepositoryCommit[]
+  repositoryIssues      RepositoryIssue[]
+  repositoryReleases    RepositoryRelease[]
+  checkRuns             CheckRun[]
+  commitTaskLinks       CommitTaskLink[]
+  aiProviders           AiProvider[]
+  aiProjectDrafts       AiProjectDraft[]
+  aiConversations       AiConversation[]
+  aiMessages            AiMessage[]
+  aiUsageLogs           AiUsageLog[]
+  aiCodeReviews         AiCodeReview[]
+  aiReviewFindings      AiReviewFinding[]
+  knowledgeBases        KnowledgeBase[]
+  documents             Document[]
+  documentChunks        DocumentChunk[]
+  securityScans         SecurityScan[]
+  vulnerabilities       Vulnerability[]
+  auditLogs             AuditLog[]
+  apiMonitors           ApiMonitor[]
+  monitorChecks         MonitorCheck[]
+  incidents             Incident[]
+  channels              Channel[]
+  channelMembers        ChannelMember[]
+  messages              Message[]
+  notifications         Notification[]
+  clients               Client[]
+  leads                 Lead[]
+  opportunities         Opportunity[]
+  proposals             Proposal[]
+  invoices              Invoice[]
+  invoiceItems          InvoiceItem[]
+  subscriptions         Subscription[]
+  usageRecords          UsageRecord[]
+  automationWorkflows   AutomationWorkflow[]
+  automationExecutions  AutomationExecution[]
+  featureFlags          FeatureFlag[]
+  supportTickets        SupportTicket[]
+  contacts              Contact[]
+  followUps             FollowUp[]
+  subscriptionPlans     SubscriptionPlan[]
+  coupons               Coupon[]
+  payments              Payment[]
+  messageReactions      MessageReaction[]
+  githubInstallations   GithubInstallation[]
+  storedFiles           StoredFile[]
+  chunkEmbeddings       ChunkEmbedding[]
+  supportTicketMessages SupportTicketMessage[]
 
   @@index([ownerId])
   @@index([deletedAt])
@@ -920,44 +991,49 @@ model Integration {
 }
 
 model Repository {
-  id            String              @id @default(cuid())
-  workspaceId   String
-  workspace     Workspace           @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
-  integrationId String?
-  integration   Integration?        @relation(fields: [integrationId], references: [id], onDelete: SetNull)
-  projectId     String?
-  project       Project?            @relation(fields: [projectId], references: [id], onDelete: SetNull)
-  provider      String              @default("github")
-  externalId    String
-  owner         String              @default("")
-  name          String              @default("")
-  fullName      String
-  description   String?
-  language      String?
-  stars         Int                 @default(0)
-  forks         Int                 @default(0)
-  openIssues    Int                 @default(0)
-  url           String
-  defaultBranch String              @default("main")
-  isPrivate     Boolean             @default(true)
+  id                   String              @id @default(cuid())
+  workspaceId          String
+  workspace            Workspace           @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  integrationId        String?
+  integration          Integration?        @relation(fields: [integrationId], references: [id], onDelete: SetNull)
+  // Phase 10: GitHub App installation that grants access to this repo, when
+  // imported through the App (null for public/operator-token imports).
+  githubInstallationId String?
+  githubInstallation   GithubInstallation? @relation(fields: [githubInstallationId], references: [id], onDelete: SetNull)
+  projectId            String?
+  project              Project?            @relation(fields: [projectId], references: [id], onDelete: SetNull)
+  provider             String              @default("github")
+  externalId           String
+  owner                String              @default("")
+  name                 String              @default("")
+  fullName             String
+  description          String?
+  language             String?
+  stars                Int                 @default(0)
+  forks                Int                 @default(0)
+  openIssues           Int                 @default(0)
+  url                  String
+  defaultBranch        String              @default("main")
+  isPrivate            Boolean             @default(true)
   // success | failure | pending | unknown (latest synced check-runs/pipelines)
-  ciStatus      String              @default("unknown")
-  lastSyncedAt  DateTime?
-  createdAt     DateTime            @default(now())
-  updatedAt     DateTime            @updatedAt
-  pullRequests  PullRequest[]
-  branches      RepositoryBranch[]
-  commits       RepositoryCommit[]
-  issues        RepositoryIssue[]
-  releases      RepositoryRelease[]
-  checkRuns     CheckRun[]
-  aiCodeReviews AiCodeReview[]
-  securityScans SecurityScan[]
+  ciStatus             String              @default("unknown")
+  lastSyncedAt         DateTime?
+  createdAt            DateTime            @default(now())
+  updatedAt            DateTime            @updatedAt
+  pullRequests         PullRequest[]
+  branches             RepositoryBranch[]
+  commits              RepositoryCommit[]
+  issues               RepositoryIssue[]
+  releases             RepositoryRelease[]
+  checkRuns            CheckRun[]
+  aiCodeReviews        AiCodeReview[]
+  securityScans        SecurityScan[]
 
   @@unique([workspaceId, provider, externalId])
   @@index([workspaceId])
   @@index([projectId])
   @@index([integrationId])
+  @@index([githubInstallationId])
 }
 
 model PullRequest {
@@ -1303,47 +1379,108 @@ model KnowledgeBase {
 }
 
 model Document {
-  id              String          @id @default(cuid())
-  workspaceId     String
-  workspace       Workspace       @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
-  knowledgeBaseId String
-  knowledgeBase   KnowledgeBase   @relation(fields: [knowledgeBaseId], references: [id], onDelete: Cascade)
-  title           String
-  sourceType      String          @default("upload")
-  sourceUrl       String?
-  storageKey      String?
-  mimeType        String?
+  id                String          @id @default(cuid())
+  workspaceId       String
+  workspace         Workspace       @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  knowledgeBaseId   String
+  knowledgeBase     KnowledgeBase   @relation(fields: [knowledgeBaseId], references: [id], onDelete: Cascade)
+  title             String
+  sourceType        String          @default("upload")
+  sourceUrl         String?
+  storageKey        String?
+  mimeType          String?
   // provider | local-hash (deterministic fallback, clearly labelled)
-  embeddingMethod String          @default("local-hash")
-  status          DocumentStatus  @default(UPLOADED)
-  deletedAt       DateTime?
-  createdAt       DateTime        @default(now())
-  updatedAt       DateTime        @updatedAt
-  chunks          DocumentChunk[]
+  embeddingMethod   String          @default("local-hash")
+  status            DocumentStatus  @default(UPLOADED)
+  // Phase 10 document versioning: re-ingesting changed content creates a
+  // new Document row with version = previous + 1 and previousVersionId
+  // pointing at the superseded row (which is soft-deleted or marked
+  // superseded by the service); chunks carry the same version number.
+  version           Int             @default(1)
+  previousVersionId String?
+  previousVersion   Document?       @relation("DocumentVersionChain", fields: [previousVersionId], references: [id], onDelete: SetNull)
+  nextVersions      Document[]      @relation("DocumentVersionChain")
+  // SHA-256 hex of the source content, for change detection / dedupe.
+  contentHash       String?
+  // Phase 10: backing object-storage file, when the source was uploaded.
+  storedFileId      String?         @unique
+  storedFile        StoredFile?     @relation(fields: [storedFileId], references: [id], onDelete: SetNull)
+  deletedAt         DateTime?
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+  chunks            DocumentChunk[]
 
   @@index([workspaceId])
   @@index([knowledgeBaseId, status])
+  @@index([previousVersionId])
+  @@index([workspaceId, contentHash])
 }
 
 model DocumentChunk {
-  id          String    @id @default(cuid())
-  workspaceId String
-  workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
-  documentId  String
-  document    Document  @relation(fields: [documentId], references: [id], onDelete: Cascade)
-  chunkIndex  Int
-  content     String
-  tokenCount  Int?
-  // Placeholder until pgvector migration (see header comment). Expected
-  // shape: number[1536]. Never query similarity against this Json column.
-  embedding   Json?
-  metadata    Json      @default("{}")
-  createdAt   DateTime  @default(now())
-  updatedAt   DateTime  @updatedAt
+  id                 String                   @id @default(cuid())
+  workspaceId        String
+  workspace          Workspace                @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  documentId         String
+  document           Document                 @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  chunkIndex         Int
+  content            String
+  tokenCount         Int?
+  // Legacy Json embedding (number[]). Phase 10 backfills it into
+  // ChunkEmbedding and keeps this column for rollback/no-loss; never run
+  // similarity search against it. Drop only in a later migration after
+  // the vector path is verified in production.
+  embedding          Json?
+  // Phase 10 provenance for the legacy Json embedding / primary vector row.
+  embeddingModel     String?
+  embeddingDimension Int?
+  // Denormalized from Document.version so retrieval can filter to the
+  // current document version without a join.
+  documentVersion    Int                      @default(1)
+  // Generated tsvector for the lexical side of hybrid search (raw SQL in
+  // the Phase 10 pgvector migration; excluded from the Prisma client).
+  contentTsv         Unsupported("tsvector")?
+  metadata           Json                     @default("{}")
+  createdAt          DateTime                 @default(now())
+  updatedAt          DateTime                 @updatedAt
+  embeddings         ChunkEmbedding[]
 
   @@unique([documentId, chunkIndex])
   @@index([workspaceId])
   @@index([documentId])
+  @@index([workspaceId, documentVersion])
+}
+
+// Phase 10 pgvector storage. One row per (chunkId, embeddingModel): a chunk
+// may hold vectors from several models (e.g. local-hash fallback plus a
+// provider model) without mixing vector spaces. Exactly one dimension
+// column is non-null and matches `dimension` (CHECK constraint in the
+// migration). Supported dimensions: 256 (local-hash), 768/1024 (common
+// Ollama models), 1536 (OpenAI text-embedding-3-small). 3072 is excluded:
+// pgvector HNSW on `vector` caps at 2000 dimensions (3072 needs halfvec;
+// add a halfvec column in a future migration if that model is adopted).
+// The Unsupported vector fields are excluded from the Prisma client:
+// insert/search via raw SQL only (see docs/phase10-schema.md).
+model ChunkEmbedding {
+  id              String                       @id @default(cuid())
+  workspaceId     String
+  workspace       Workspace                    @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  chunkId         String
+  chunk           DocumentChunk                @relation(fields: [chunkId], references: [id], onDelete: Cascade)
+  embeddingModel  String
+  // provider | local-hash (mirrors Document.embeddingMethod vocabulary)
+  embeddingMethod String                       @default("provider")
+  dimension       Int
+  embedding256    Unsupported("vector(256)")?
+  embedding768    Unsupported("vector(768)")?
+  embedding1024   Unsupported("vector(1024)")?
+  embedding1536   Unsupported("vector(1536)")?
+  createdAt       DateTime                     @default(now())
+  updatedAt       DateTime                     @updatedAt
+
+  @@unique([chunkId, embeddingModel])
+  @@index([workspaceId])
+  @@index([workspaceId, embeddingModel, dimension])
+  @@index([chunkId])
 }
 
 // ------------------------------------------------------- security & monitoring
@@ -1857,25 +1994,63 @@ model SystemSetting {
 }
 
 model SupportTicket {
-  id          String         @id @default(cuid())
-  workspaceId String
-  workspace   Workspace      @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
-  requesterId String
-  requester   User           @relation("TicketRequester", fields: [requesterId], references: [id], onDelete: Cascade)
-  assigneeId  String?
-  assignee    User?          @relation("TicketAssignee", fields: [assigneeId], references: [id], onDelete: SetNull)
-  subject     String
-  body        String
-  status      TicketStatus   @default(OPEN)
-  priority    TicketPriority @default(MEDIUM)
-  resolvedAt  DateTime?
-  createdAt   DateTime       @default(now())
-  updatedAt   DateTime       @updatedAt
+  id              String                 @id @default(cuid())
+  workspaceId     String
+  workspace       Workspace              @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  requesterId     String
+  requester       User                   @relation("TicketRequester", fields: [requesterId], references: [id], onDelete: Cascade)
+  assigneeId      String?
+  assignee        User?                  @relation("TicketAssignee", fields: [assigneeId], references: [id], onDelete: SetNull)
+  subject         String
+  body            String
+  status          TicketStatus           @default(OPEN)
+  priority        TicketPriority         @default(MEDIUM)
+  // Phase 10 admin-panel fields. category/source are service-validated
+  // strings (e.g. category: billing|technical|account|other;
+  // source: web|mobile|email|admin).
+  category        String?
+  source          String                 @default("web")
+  tags            Json                   @default("[]")
+  firstResponseAt DateTime?
+  lastReplyAt     DateTime?
+  slaDueAt        DateTime?
+  resolvedAt      DateTime?
+  closedAt        DateTime?
+  createdAt       DateTime               @default(now())
+  updatedAt       DateTime               @updatedAt
+  messages        SupportTicketMessage[]
 
   @@index([workspaceId])
   @@index([workspaceId, status])
   @@index([requesterId])
   @@index([assigneeId])
+  // Admin queue (platform/bypass lane): open tickets by age and assignee.
+  @@index([status, createdAt])
+  @@index([assigneeId, status])
+}
+
+// Phase 10: ticket replies + internal notes. INTERNAL messages must never
+// be returned to the requester — RLS scopes rows to the workspace, the
+// visibility filter is a mandatory service-layer check (documented in
+// docs/phase10-schema.md). attachments is a Json array of StoredFile ids.
+model SupportTicketMessage {
+  id          String                  @id @default(cuid())
+  workspaceId String
+  workspace   Workspace               @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  ticketId    String
+  ticket      SupportTicket           @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  authorId    String?
+  author      User?                   @relation("TicketMessageAuthor", fields: [authorId], references: [id], onDelete: SetNull)
+  authorType  TicketAuthorType        @default(USER)
+  visibility  TicketMessageVisibility @default(PUBLIC)
+  body        String
+  attachments Json                    @default("[]")
+  createdAt   DateTime                @default(now())
+  updatedAt   DateTime                @updatedAt
+
+  @@index([workspaceId])
+  @@index([ticketId, createdAt])
+  @@index([authorId])
 }
 
 // Phase 4: AI project-manager drafts. A draft is reviewed by a human and
@@ -1982,4 +2157,88 @@ model MessageReaction {
   @@unique([messageId, userId, emoji])
   @@index([workspaceId])
   @@index([messageId])
+}
+
+// ---------------------------------------------------------------- Phase 10
+
+// GitHub App installation -> workspace mapping. installationId is globally
+// unique: the same GitHub installation can never be linked to two
+// workspaces (the DB constraint is the last line of defence; the service
+// must still verify, via the GitHub API with the App credentials, that the
+// linking user actually controls the installation before inserting).
+// Webhook handlers resolve the tenant by installationId on the system lane,
+// then bind that workspace context. A REMOVED installation keeps its row
+// (audit/history); re-installing creates a new installationId on GitHub.
+model GithubInstallation {
+  id                  String                   @id @default(cuid())
+  workspaceId         String
+  workspace           Workspace                @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  // GitHub's numeric installation id (BigInt in the Prisma client;
+  // serialize to string/number explicitly in API responses).
+  installationId      BigInt                   @unique
+  accountId           BigInt?
+  accountLogin        String
+  accountType         GithubAccountType
+  // App permissions granted to this installation, as reported by GitHub
+  // (e.g. {"contents":"read","metadata":"read"}); events subscribed to.
+  permissions         Json                     @default("{}")
+  events              Json                     @default("[]")
+  // all | selected (GitHub repository_selection)
+  repositorySelection String?
+  status              GithubInstallationStatus @default(ACTIVE)
+  suspendedAt         DateTime?
+  removedAt           DateTime?
+  linkedById          String?
+  linkedBy            User?                    @relation("GithubInstallationLinker", fields: [linkedById], references: [id], onDelete: SetNull)
+  linkedAt            DateTime                 @default(now())
+  lastEventAt         DateTime?
+  createdAt           DateTime                 @default(now())
+  updatedAt           DateTime                 @updatedAt
+  repositories        Repository[]
+
+  @@index([workspaceId])
+  @@index([workspaceId, status])
+  @@index([accountLogin])
+}
+
+// Object-storage file metadata (bytes live in local/MinIO/S3/R2 via the
+// storage abstraction; this row is the tenant-scoped record + quota unit).
+// storageKey is globally unique and must be server-generated
+// (e.g. workspaces/<workspaceId>/<cuid>-<name>), never client-supplied.
+// Quota usage per workspace =
+//   SELECT COALESCE(SUM("sizeBytes"),0) FROM "StoredFile"
+//   WHERE "workspaceId" = $1 AND "deletedAt" IS NULL;
+// Files are downloadable only when scanStatus = CLEAN (or SKIPPED by an
+// explicit, audited policy) — enforced by the service, not the schema.
+model StoredFile {
+  id             String          @id @default(cuid())
+  workspaceId    String
+  workspace      Workspace       @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  storageKey     String          @unique
+  bucket         String?
+  provider       StorageProvider @default(LOCAL)
+  originalName   String?
+  mimeType       String
+  // BigInt in the Prisma client; serialize explicitly in API responses.
+  sizeBytes      BigInt
+  checksumSha256 String?
+  uploadedById   String?
+  uploadedBy     User?           @relation("StoredFileUploader", fields: [uploadedById], references: [id], onDelete: SetNull)
+  scanStatus     FileScanStatus  @default(PENDING)
+  scannedAt      DateTime?
+  scanDetails    Json?
+  // document | attachment | export | avatar | other (service-validated)
+  purpose        String?
+  metadata       Json            @default("{}")
+  deletedAt      DateTime?
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+  document       Document?
+
+  @@index([workspaceId])
+  @@index([workspaceId, deletedAt])
+  @@index([workspaceId, scanStatus])
+  @@index([workspaceId, createdAt])
+  @@index([uploadedById])
+  @@index([checksumSha256])
 }

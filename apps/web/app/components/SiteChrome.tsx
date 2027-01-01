@@ -60,6 +60,7 @@ export function SiteFooter() {
             <li><Link href="/privacy">{t('marketing.footer.privacy')}</Link></li>
             <li><Link href="/terms">{t('marketing.footer.terms')}</Link></li>
             <li><Link href="/security">{t('marketing.nav.security')}</Link></li>
+            <li><Link href="/delete-account">{t('marketing.footer.deleteAccount')}</Link></li>
           </ul>
         </nav>
       </div>

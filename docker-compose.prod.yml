@@ -5,16 +5,33 @@
 # itself, and it has NOT been run locally (no Docker in the dev
 # environment). Read infrastructure/README.md before first use —
 # especially: required environment variables, TLS bootstrap, running
-# Prisma migrations (not automatic), and backup/restore.
+# Prisma migrations, and backup/restore.
 #
 # Usage (on the target host, after creating .env.production):
 #   docker compose -f docker-compose.prod.yml --env-file .env.production up -d --build
+# Optional profiles:
+#   --profile worker   background worker (queues; Phase 10)
+#   --profile storage  MinIO object storage (Phase 10)
+#   --profile migrate  one-shot Prisma migration job, run explicitly:
+#     docker compose -f docker-compose.prod.yml --env-file .env.production \
+#       --profile migrate run --rm migrate
 #
 # Secrets: supplied only via .env.production on the host (never
 # committed, never baked into images). Required values use
 # ${VAR:?error} so compose refuses to start with a missing secret
 # instead of silently using a default. There are no default passwords
 # anywhere in this file.
+#
+# Phase 10 hardening (W4): pinned service images (pgvector
+# 0.8.0-pg16, redis 7.4.11-alpine, nginx 1.27-alpine; certbot/minio
+# remain :latest — no specific tag could be verified from the dev
+# environment, Dependabot will propose pins), app images tagged via
+# IMAGE_TAG (set per release, never implicitly latest), read-only
+# root filesystems + tmpfs, cap_drop ALL with minimal cap_add,
+# no-new-privileges, CPU/memory limits, log rotation, healthchecks
+# on every long-running service, internal backend network.
+# None of this has run under Docker yet — first `compose up` on a
+# Docker host is the verification gate (docs/phase10-infra.md).
 
 name: devpilot-ai-prod
 
@@ -24,12 +41,10 @@ name: devpilot-ai-prod
 services:
   # ------------------------------------------------------------------
   postgres:
-    # pgvector-enabled Postgres, same major as local dev compose.
-    # Pin and upgrade deliberately (major upgrades need a dump/restore
+    # pgvector-enabled Postgres, same pin as local dev compose.
+    # Upgrade deliberately (major upgrades need a dump/restore
     # or pg_upgrade plan — never just bump this tag on live data).
-    # Note: the schema does not use the vector extension yet
-    # (embeddings are Json); the image keeps the option open.
-    image: pgvector/pgvector:pg16
+    image: pgvector/pgvector:0.8.0-pg16
     restart: unless-stopped
     logging:
       driver: json-file
@@ -42,8 +57,23 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env.production}
     volumes:
       - postgres_data:/var/lib/postgresql/data
-    # No published ports: the database is reachable only from the
-    # internal backend network (api + operator exec sessions).
+    # Entrypoint starts as root, chowns PGDATA, drops to the
+    # postgres user; the caps below are the minimum for that.
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /var/run/postgresql
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 2G
+    # No published ports: reachable only from the internal backend
+    # network (api/worker/migrate + operator exec sessions).
     networks:
       - backend
     healthcheck:
@@ -55,10 +85,9 @@ services:
 
   # ------------------------------------------------------------------
   redis:
-    # Planned cache/queue backend. The API does not use Redis yet;
-    # REDIS_URL is wired now so enabling it later is a code change,
-    # not an infrastructure change. Password-protected, internal only.
-    image: redis:7-alpine
+    # Cache/queue backend (BullMQ in Phase 10). Password-protected,
+    # internal only, AOF persistence on the named volume.
+    image: redis:7.4.11-alpine
     restart: unless-stopped
     logging:
       driver: json-file
@@ -75,6 +104,18 @@ services:
       REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env.production}
     volumes:
       - redis_data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
     networks:
       - backend
     healthcheck:
@@ -85,11 +126,53 @@ services:
       start_period: 10s
 
   # ------------------------------------------------------------------
+  # One-shot migration job (profile: migrate). Builds the `migrator`
+  # stage of apps/api/Dockerfile (builder tree incl. Prisma CLI +
+  # schema), runs `prisma migrate deploy`, exits. Run it BEFORE
+  # starting a new api/worker version; it is never part of `up`.
+  migrate:
+    profiles: ["migrate"]
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+      target: migrator
+    image: devpilot-migrate:${IMAGE_TAG:-phase10-local}
+    restart: "no"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    environment:
+      NODE_ENV: production
+      HOME: /tmp
+      DATABASE_URL: postgresql://${POSTGRES_USER:?set POSTGRES_USER}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:?set POSTGRES_DB}?schema=public
+    depends_on:
+      postgres:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1G
+    networks:
+      - backend
+
+  # ------------------------------------------------------------------
   api:
     build:
       context: .
       dockerfile: apps/api/Dockerfile
-    image: devpilot-api:latest
+      target: runtime
+    # Set IMAGE_TAG per release in .env.production (e.g. a git SHA);
+    # the default is an explicit local tag, never `latest`.
+    image: devpilot-api:${IMAGE_TAG:-phase10-local}
     restart: unless-stopped
     logging:
       driver: json-file
@@ -130,14 +213,126 @@ services:
     networks:
       - backend
       - frontend
+    # Image already runs as `node` (uid 1000); pin it here too so a
+    # future Dockerfile change cannot silently regain root.
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
     security_opt:
       - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 1G
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4000/api/v1/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 30s
       timeout: 5s
       retries: 3
       start_period: 20s
+
+  # ------------------------------------------------------------------
+  # Background worker (profile: worker, Phase 10 queues). Same image
+  # and environment contract as the API; only the entrypoint differs.
+  # CONTRACT for the queues worker (W2): the compiled entrypoint must
+  # be apps/api/dist/worker.js, must not bind an HTTP port, and must
+  # exit non-zero on fatal startup errors (missing REDIS_URL etc.)
+  # so restart policy + logs surface the failure. If the entrypoint
+  # lands elsewhere, change `command` here in the same change.
+  worker:
+    profiles: ["worker"]
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+      target: runtime
+    image: devpilot-api:${IMAGE_TAG:-phase10-local}
+    command: ["node", "apps/api/dist/worker.js"]
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    env_file:
+      - .env.production
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgresql://${POSTGRES_USER:?set POSTGRES_USER}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:?set POSTGRES_DB}?schema=public
+      REDIS_URL: redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD}@redis:6379
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env.production (openssl rand -hex 32)}
+      AI_ENCRYPTION_KEY: ${AI_ENCRYPTION_KEY:?set AI_ENCRYPTION_KEY in .env.production (openssl rand -hex 32)}
+      MONITOR_ALLOW_PRIVATE: "0"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - backend
+      - frontend
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1G
+    healthcheck:
+      # No HTTP port to probe: verify PID 1 is still the worker
+      # entrypoint (a crashed/replaced main process fails this).
+      test: ["CMD", "node", "-e", "process.exit(require('fs').readFileSync('/proc/1/cmdline','utf8').includes('worker.js')?0:1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  # ------------------------------------------------------------------
+  # MinIO object storage (profile: storage, Phase 10). Internal only:
+  # no published ports; the API/worker reach it on the backend
+  # network. Public file delivery, if ever needed, goes through the
+  # API or a deliberate nginx location — not a published MinIO port.
+  minio:
+    profiles: ["storage"]
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?set MINIO_ROOT_USER in .env.production}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env.production}
+    volumes:
+      - minio_data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1G
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
 
   # ------------------------------------------------------------------
   web:
@@ -150,7 +345,7 @@ services:
         # site behind nginx, e.g. https://devpilot.example.com).
         # Changing it requires rebuilding the web image.
         NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:?set NEXT_PUBLIC_API_URL in .env.production}
-    image: devpilot-web:latest
+    image: devpilot-web:${IMAGE_TAG:-phase10-local}
     restart: unless-stopped
     logging:
       driver: json-file
@@ -167,8 +362,22 @@ services:
     # No published ports: public traffic arrives via nginx only.
     networks:
       - frontend
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp
+      # Next.js writes its incremental cache at runtime; tmpfs owned
+      # by the node user keeps the root filesystem read-only. Cache
+      # is disposable by design (regenerated from the build output).
+      - /app/apps/web/.next/cache:uid=1000,gid=1000,mode=0755
+    cap_drop: [ALL]
     security_opt:
       - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1G
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 30s
@@ -186,8 +395,10 @@ services:
         max-size: "10m"
         max-file: "3"
     depends_on:
-      - web
-      - api
+      web:
+        condition: service_healthy
+      api:
+        condition: service_healthy
     # The ONLY published ports in the stack.
     ports:
       - "80:80"
@@ -201,8 +412,22 @@ services:
       - certbot_www:/var/www/certbot:ro
     networks:
       - frontend
+    # Master process starts as root to bind 80/443 and read TLS keys,
+    # workers drop to the nginx user. Minimal caps for exactly that.
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /var/cache/nginx
+      - /var/run
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, NET_BIND_SERVICE, SETGID, SETUID]
     security_opt:
       - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 256M
     healthcheck:
       # Plain HTTP on 80 redirects (301) once running; wget ships in
       # the alpine image. -S prints headers; any HTTP response = up.
@@ -218,9 +443,28 @@ services:
   certbot:
     image: certbot/certbot:latest
     profiles: ["certbot"]
+    restart: "no"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     volumes:
       - certbot_etc:/etc/letsencrypt
       - certbot_www:/var/www/certbot
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /var/lib/letsencrypt
+      - /var/log/letsencrypt
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
     networks:
       - frontend
 
@@ -229,12 +473,13 @@ networks:
     driver: bridge
   backend:
     driver: bridge
-    # Internal: no route to the internet. Postgres/Redis live here;
-    # only the API bridges backend <-> frontend.
+    # Internal: no route to the internet. Postgres/Redis/MinIO live
+    # here; only api/worker bridge backend <-> frontend.
     internal: true
 
 volumes:
   postgres_data:
   redis_data:
+  minio_data:
   certbot_etc:
   certbot_www:

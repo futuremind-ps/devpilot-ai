@@ -580,12 +580,12 @@ export default function SecuritySection({ workspaceId, role }: Props) {
         </>
       )}
 
-      <div className="tabs" role="tablist">
+      <div className="tabs" role="group" aria-label={t('security.title')}>
         {TABS.map((key) => (
           <button
             key={key}
             className="btn secondary"
-            role="tab"
+            type="button"
             aria-pressed={tab === key}
             onClick={() => setTab(key)}
           >

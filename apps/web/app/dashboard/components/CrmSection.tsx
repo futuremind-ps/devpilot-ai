@@ -169,9 +169,9 @@ export default function CrmSection({ workspaceId, canWrite, members }: Props) {
       {notice && <p className="notice" role="status">{notice}</p>}
       {loading && <p className="muted">{t('common.loading')}</p>}
 
-      <div className="tabs" role="tablist">
+      <div className="tabs" role="group" aria-label={t('crm.title')}>
         {TABS.map((x) => (
-          <button key={x} className="btn secondary small" role="tab" aria-pressed={tab === x} onClick={() => setTab(x)}>
+          <button key={x} className="btn secondary small" type="button" aria-pressed={tab === x} onClick={() => setTab(x)}>
             {t(`crm.tabs.${x}`)}
           </button>
         ))}
@@ -181,21 +181,21 @@ export default function CrmSection({ workspaceId, canWrite, members }: Props) {
         <>
           {canWrite && (
             <div className="form-grid">
-              <div><label>{t('crm.name')}</label>
-                <input value={clientForm.name} onChange={(e) => setClientForm({ ...clientForm, name: e.target.value })} /></div>
-              <div><label>{t('crm.company')}</label>
-                <input value={clientForm.company} onChange={(e) => setClientForm({ ...clientForm, company: e.target.value })} /></div>
-              <div><label>{t('crm.email')}</label>
-                <input type="email" value={clientForm.email} onChange={(e) => setClientForm({ ...clientForm, email: e.target.value })} /></div>
-              <div><label>{t('crm.phone')}</label>
-                <input value={clientForm.phone} onChange={(e) => setClientForm({ ...clientForm, phone: e.target.value })} /></div>
-              <div><label>{t('crm.linkedUser')}</label>
-                <select value={clientForm.userId} onChange={(e) => setClientForm({ ...clientForm, userId: e.target.value })}>
+              <div><label htmlFor="crm-client-name">{t('crm.name')}</label>
+                <input id="crm-client-name" value={clientForm.name} onChange={(e) => setClientForm({ ...clientForm, name: e.target.value })} /></div>
+              <div><label htmlFor="crm-client-company">{t('crm.company')}</label>
+                <input id="crm-client-company" value={clientForm.company} onChange={(e) => setClientForm({ ...clientForm, company: e.target.value })} /></div>
+              <div><label htmlFor="crm-client-email">{t('crm.email')}</label>
+                <input id="crm-client-email" type="email" value={clientForm.email} onChange={(e) => setClientForm({ ...clientForm, email: e.target.value })} /></div>
+              <div><label htmlFor="crm-client-phone">{t('crm.phone')}</label>
+                <input id="crm-client-phone" value={clientForm.phone} onChange={(e) => setClientForm({ ...clientForm, phone: e.target.value })} /></div>
+              <div><label htmlFor="crm-client-user">{t('crm.linkedUser')}</label>
+                <select id="crm-client-user" value={clientForm.userId} onChange={(e) => setClientForm({ ...clientForm, userId: e.target.value })}>
                   <option value="">{t('common.none')}</option>
                   {members.map((m) => <option key={m.id} value={m.id}>{m.name}{m.role ? ` (${m.role})` : ''}</option>)}
                 </select></div>
-              <div><label>{t('crm.notes')}</label>
-                <input value={clientForm.notes} onChange={(e) => setClientForm({ ...clientForm, notes: e.target.value })} /></div>
+              <div><label htmlFor="crm-client-notes">{t('crm.notes')}</label>
+                <input id="crm-client-notes" value={clientForm.notes} onChange={(e) => setClientForm({ ...clientForm, notes: e.target.value })} /></div>
             </div>
           )}
           {canWrite && (

@@ -94,8 +94,10 @@ erDiagram
 
 ## pgvector note
 
-`DocumentChunk.embedding` is `Json?` so `prisma validate` passes without the extension. The production migration must `CREATE EXTENSION vector`, add `embeddingVector vector(1536)` with an ivfflat cosine index via raw SQL, backfill, then switch the Prisma field to `Unsupported("vector(1536)")?`. Similarity search must never run against the Json column. The dev `docker-compose.yml` uses a pgvector-enabled Postgres image for this.
+Phase 10: embeddings live in `ChunkEmbedding` (one row per `(chunkId, embeddingModel)`, dimension-typed `vector(256/768/1024/1536)` columns, partial HNSW cosine index per column, raw-SQL access only — `Unsupported` fields are excluded from the Prisma client). `DocumentChunk.embedding` Json is legacy: backfilled by `20270101022000_phase10_pgvector`, kept for rollback, never used for similarity search. The migration fails fast (atomically) if the pgvector extension is unavailable, so every migration environment must provide it. See `docs/phase10-schema.md`.
+
+Phase 10 also adds `GithubInstallation` (globally unique `installationId` → one workspace), `StoredFile` (object-storage metadata + quota unit), `SupportTicketMessage` (replies/internal notes), passkey credential metadata fields, and `Document` versioning — each new tenant table with Phase 9-pattern RLS in its creating migration.
 
 ## Migrations
 
-No migrations exist yet (no database in the current environment). Phase 3: `prisma migrate dev` against local compose Postgres, review generated SQL, commit migrations. Never edit an applied migration; never run `migrate reset` against shared/production data.
+Migrations live in `packages/database/prisma/migrations/` (latest: `20270101024000_phase10_passkeys_support_document_versions`). Apply with `prisma migrate deploy` as the owner/migration role; the API connects as `devpilot_app` (see `docs/phase9-rls.md`). Never edit an applied migration; never run `migrate reset` against shared/production data.

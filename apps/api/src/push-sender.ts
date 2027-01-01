@@ -17,6 +17,9 @@
  * per getReceipts request. Docs: https://docs.expo.dev/push-notifications/sending-notifications/
  */
 
+import type { Job, Queue } from './queues';
+import { assertQueueUsableInProduction, QueueNotConfiguredError } from './email/queue';
+
 export type FetchFn = typeof fetch;
 export type EnvMap = Record<string, string | undefined>;
 
@@ -240,4 +243,85 @@ export class ExpoPushSender {
     }
     return { status: 'ok', receipts, deadTokens };
   }
+}
+
+/* ------------------------------------------------------------------ */
+/* Phase 10 (W8): distributed-queue wiring for push delivery           */
+/* ------------------------------------------------------------------ */
+export { QueueNotConfiguredError };
+
+export interface PushJobPayload {
+  /** Explicit Expo messages (tokens included — treat payloads as sensitive). */
+  messages?: ExpoPushMessage[];
+  /** Or resolve the user's registered devices in the worker. */
+  userId?: string;
+  title?: string;
+  body?: string;
+  data?: Record<string, unknown>;
+}
+
+/** Enqueue one push job for the worker process (job type 'push').
+ *  Production without REDIS_URL throws QueueNotConfiguredError (503)
+ *  instead of silently using the dev/test in-memory queue. */
+export async function enqueuePushJob(
+  queue: Queue,
+  payload: PushJobPayload,
+  opts: { idempotencyKey?: string; env?: Record<string, string | undefined> } = {},
+): Promise<{ jobId: string; deduped: boolean; backend: string; status: 'queued' }> {
+  if (!payload.messages?.length && !payload.userId) {
+    throw new Error('push job requires messages[] or userId');
+  }
+  assertQueueUsableInProduction(queue, opts.env ?? process.env);
+  const result = await queue.enqueue(
+    'push',
+    payload as unknown as Record<string, unknown>,
+    { idempotencyKey: opts.idempotencyKey ? `push:${opts.idempotencyKey}` : undefined },
+  );
+  return { jobId: result.id, deduped: result.deduped, backend: queue.backend, status: 'queued' };
+}
+
+export interface PushJobHandlerDeps {
+  /** Resolve Expo tokens for a userId payload (worker: store lookup). */
+  resolveTokens?: (userId: string) => Promise<string[]>;
+  /** Prune DeviceNotRegistered tokens (worker: delete device rows). */
+  pruneDeadTokens?: (tokens: string[]) => Promise<void>;
+}
+
+/**
+ * Worker handler for 'push' jobs. Not-configured, no-device and chunk
+ * failures throw so the queue retries/dead-letters visibly; a job never
+ * completes claiming a send that did not happen. Retries can re-send to
+ * already-accepted tokens — producers should set an idempotency key and
+ * a collapseId where duplicates matter.
+ */
+export function createPushJobHandler(
+  sender: ExpoPushSender,
+  deps: PushJobHandlerDeps = {},
+): (job: Job) => Promise<void> {
+  return async (job) => {
+    const payload = job.payload as unknown as PushJobPayload;
+    let messages = payload.messages ?? [];
+    if (!messages.length && payload.userId) {
+      if (!deps.resolveTokens) throw new Error('push job has userId but no token resolver is wired');
+      const tokens = await deps.resolveTokens(payload.userId);
+      if (!tokens.length) throw new Error(`push job: user ${payload.userId} has no registered devices`);
+      messages = tokens.map((to) => ({
+        to, title: payload.title, body: payload.body, data: payload.data,
+      }));
+    }
+    if (!messages.length) throw new Error('push job payload has no messages');
+    if (!sender.configured) {
+      throw new Error('push_not_configured: set EXPO_ACCESS_TOKEN (or EXPO_PUSH_ENABLED=1 for dev)');
+    }
+    const result = await sender.send(messages);
+    if (result.deadTokens.length && deps.pruneDeadTokens) {
+      await deps.pruneDeadTokens(result.deadTokens);
+    }
+    if (result.failures.length) {
+      throw new Error(`expo push failed for ${result.failures.length} chunk(s): ${result.failures[0].error}`);
+    }
+    if (result.tickets.length === 0 && result.invalidTokens.length === messages.length) {
+      throw new Error('push job: every token was malformed; nothing was sent');
+    }
+  };
 }

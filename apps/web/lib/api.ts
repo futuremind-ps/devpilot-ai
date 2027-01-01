@@ -123,6 +123,41 @@ export async function api<T>(path: string, options: { method?: string; body?: un
   return r.json;
 }
 
+/**
+ * Authenticated fetch returning the raw Response (Phase 10 AI SSE streaming).
+ * Same session restore + one 401 refresh-retry as api(); the retry happens
+ * before the body is read, so a rejected request is never replayed after
+ * partial streaming. Caller owns reading/closing the body.
+ */
+export async function apiFetch(
+  path: string,
+  options: { method?: string; body?: unknown; signal?: AbortSignal } = {},
+): Promise<Response> {
+  if (!accessToken) await restoreSession();
+  const send = () =>
+    fetch(`${API_URL}/api/v1${path}`, {
+      method: options.method ?? 'GET',
+      credentials: 'include',
+      signal: options.signal,
+      headers: {
+        'content-type': 'application/json',
+        accept: 'text/event-stream',
+        'x-devpilot-client': 'web',
+        ...(accessToken ? { authorization: `Bearer ${accessToken}` } : {}),
+        ...(csrfToken ? { 'x-csrf-token': csrfToken } : {}),
+        ...(sessionId ? { 'x-devpilot-session': sessionId } : {}),
+      },
+      body: options.body === undefined ? undefined : JSON.stringify(options.body),
+    });
+  let res = await send();
+  if (res.status === 401) {
+    accessToken = null;
+    if (await restoreSession()) res = await send();
+    else setTokens(null);
+  }
+  return res;
+}
+
 export async function logoutEverywhere(): Promise<void> {
   try {
     await raw('/auth/logout', { method: 'POST', body: {}, auth: false });

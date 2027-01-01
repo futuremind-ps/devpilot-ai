@@ -36,6 +36,9 @@ export interface ProviderCandidate {
   /** Monthly token budget; candidate is skipped when exhausted. */
   monthlyTokenLimit?: number | null;
   usedTokensThisMonth?: number;
+  /** Phase 10: caller-determined skip (e.g. monthly cost quota reached,
+   *  undecryptable key). Recorded as an attempt, candidate never called. */
+  skipReason?: string;
 }
 
 export interface RoutingAttempt {
@@ -74,6 +77,7 @@ export function orderCandidates(candidates: ProviderCandidate[], feature: AiFeat
     .sort((a, b) => (a.priority ?? 100) - (b.priority ?? 100))
     .map((candidate) => {
       const model = resolveModelForFeature(candidate, feature);
+      if (candidate.skipReason) return { candidate, model: model ?? '', skipReason: candidate.skipReason };
       if (candidate.isActive === false) return { candidate, model: model ?? '', skipReason: 'inactive' };
       if (!model) return { candidate, model: '', skipReason: `no_model_for_${feature}` };
       if (candidate.monthlyTokenLimit != null
@@ -108,6 +112,19 @@ export interface FallbackOptions {
   chatFn?: typeof providerChat;
   embeddingsFn?: typeof providerEmbeddings;
   onAttempt?: (attempt: RoutingAttempt) => void;
+  /** Phase 10: caller cancellation (e.g. client disconnect). Checked
+   *  before every attempt and raced against in-flight calls; an aborted
+   *  call stops the whole chain (no fallback after cancellation). */
+  signal?: AbortSignal;
+  /** Per-attempt timeout. The underlying ai-core fetch has its own 60s
+   *  cap; this bounds how long routing waits before retry/fallback.
+   *  Default 60_000. 0 disables the routing-level timeout. */
+  timeoutMs?: number;
+  /** Retries per candidate on retryable errors (in addition to the first
+   *  try) before falling back to the next candidate. Default 1. */
+  maxRetries?: number;
+  /** Base backoff between retries (doubled each retry). Default 250ms. */
+  retryDelayMs?: number;
 }
 
 export interface ChatFallbackResult {
@@ -117,43 +134,123 @@ export interface ChatFallbackResult {
   attempts: RoutingAttempt[];
 }
 
-export async function chatWithFallback(
-  candidates: ProviderCandidate[], feature: Exclude<AiFeature, 'embeddings'>,
-  messages: ChatMessage[], opts: FallbackOptions & { json?: boolean } = {},
-): Promise<ChatFallbackResult> {
-  const chatFn = opts.chatFn ?? providerChat;
+const sleep = (ms: number, signal?: AbortSignal): Promise<void> => new Promise((resolve, reject) => {
+  if (signal?.aborted) { reject(new AiProviderError('ai_cancelled', 'AI request cancelled')); return; }
+  const timer = setTimeout(resolve, ms);
+  signal?.addEventListener('abort', () => {
+    clearTimeout(timer);
+    reject(new AiProviderError('ai_cancelled', 'AI request cancelled'));
+  }, { once: true });
+});
+
+/** Race a provider call against timeout + caller cancellation. */
+async function withTimeoutAndSignal<T>(
+  call: () => Promise<T>, timeoutMs: number, signal?: AbortSignal,
+): Promise<T> {
+  if (signal?.aborted) throw new AiProviderError('ai_cancelled', 'AI request cancelled');
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  try {
+    return await Promise.race([
+      call(),
+      new Promise<T>((_resolve, reject) => {
+        if (timeoutMs > 0) {
+          timer = setTimeout(() => reject(new AiProviderError('ai_provider_unreachable',
+            `AI provider did not respond within ${timeoutMs}ms`)), timeoutMs);
+        }
+        if (signal) {
+          onAbort = () => reject(new AiProviderError('ai_cancelled', 'AI request cancelled'));
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+  }
+}
+
+/**
+ * Shared fallback chain: priority order, skip reasons recorded, retryable
+ * errors retried per candidate then advance to the next candidate,
+ * non-retryable errors stop the chain (except codes in continueOnCodes,
+ * e.g. Anthropic embeddings). Cancellation stops everything immediately.
+ * When no candidate was actually called, the error is ai_not_configured
+ * with the skip attempts attached (callers may map quota skips to 429).
+ */
+async function runWithFallback<T>(
+  candidates: ProviderCandidate[], feature: AiFeature, opts: FallbackOptions,
+  call: (candidate: ProviderCandidate, model: string) => Promise<T>,
+  continueOnCodes: string[] = [],
+): Promise<{ value: T; providerId: string; model: string; attempts: RoutingAttempt[] }> {
   const ordered = orderCandidates(candidates, feature);
   const attempts: RoutingAttempt[] = [];
+  const timeoutMs = opts.timeoutMs ?? 60_000;
+  const maxRetries = Math.max(0, opts.maxRetries ?? 1);
   let lastError: unknown = null;
+  let calledAny = false;
   for (const { candidate, model, skipReason } of ordered) {
     if (skipReason) {
       const attempt: RoutingAttempt = { providerId: candidate.id, model: model || null, ok: false, code: skipReason, latencyMs: 0 };
       attempts.push(attempt); opts.onAttempt?.(attempt);
       continue;
     }
-    const started = Date.now();
-    try {
-      const result = await chatFn(toCallConfig(candidate, model), messages, { json: opts.json });
-      const attempt: RoutingAttempt = { providerId: candidate.id, model, ok: true, latencyMs: Date.now() - started };
-      attempts.push(attempt); opts.onAttempt?.(attempt);
-      return { result, providerId: candidate.id, model, attempts };
-    } catch (err) {
-      lastError = err;
-      const attempt: RoutingAttempt = {
-        providerId: candidate.id, model, ok: false,
-        code: err instanceof AiProviderError ? err.code : 'ai_provider_error',
-        message: redactSecrets(String((err as Error)?.message ?? err), candidate.apiKey ? [candidate.apiKey] : []).slice(0, 300),
-        latencyMs: Date.now() - started,
-      };
-      attempts.push(attempt); opts.onAttempt?.(attempt);
-      if (!isRetryableProviderError(err)) break;
+    for (let tryIndex = 0; tryIndex <= maxRetries; tryIndex += 1) {
+      if (opts.signal?.aborted) {
+        throw new AiRoutingError('ai_cancelled', 'AI request cancelled', attempts);
+      }
+      calledAny = true;
+      const started = Date.now();
+      try {
+        const value = await withTimeoutAndSignal(
+          () => call(candidate, model), timeoutMs, opts.signal);
+        const attempt: RoutingAttempt = { providerId: candidate.id, model, ok: true, latencyMs: Date.now() - started };
+        attempts.push(attempt); opts.onAttempt?.(attempt);
+        return { value, providerId: candidate.id, model, attempts };
+      } catch (err) {
+        lastError = err;
+        const code = err instanceof AiProviderError ? err.code : 'ai_provider_error';
+        const attempt: RoutingAttempt = {
+          providerId: candidate.id, model, ok: false, code,
+          message: redactSecrets(String((err as Error)?.message ?? err), candidate.apiKey ? [candidate.apiKey] : []).slice(0, 300),
+          latencyMs: Date.now() - started,
+        };
+        attempts.push(attempt); opts.onAttempt?.(attempt);
+        if (code === 'ai_cancelled' || opts.signal?.aborted) {
+          throw new AiRoutingError('ai_cancelled', 'AI request cancelled', attempts);
+        }
+        if (!isRetryableProviderError(err)) {
+          if (continueOnCodes.includes(code)) break; // next candidate
+          throw new AiRoutingError(code, `AI provider failed for feature ${feature}`, attempts);
+        }
+        // Rate-limited: do not retry the same provider after a short
+        // backoff (the limit will not have cleared) — the next candidate
+        // IS the retry. Other retryable errors retry in place first.
+        if (tryIndex < maxRetries && code !== 'ai_provider_rate_limited') {
+          await sleep((opts.retryDelayMs ?? 250) * 2 ** tryIndex, opts.signal)
+            .catch(() => { throw new AiRoutingError('ai_cancelled', 'AI request cancelled', attempts); });
+        } else {
+          break;
+        }
+      }
     }
   }
-  if (!attempts.some((a) => a.code && !['inactive', 'monthly_quota_exhausted'].includes(a.code) && !a.code.startsWith('no_model'))) {
+  if (!calledAny) {
     throw new AiRoutingError('ai_not_configured', `no AI provider configured for feature ${feature}`, attempts);
   }
   const code = lastError instanceof AiProviderError ? lastError.code : 'ai_provider_error';
   throw new AiRoutingError(code, `all AI providers failed for feature ${feature}`, attempts);
+}
+
+export async function chatWithFallback(
+  candidates: ProviderCandidate[], feature: Exclude<AiFeature, 'embeddings'>,
+  messages: ChatMessage[], opts: FallbackOptions & { json?: boolean } = {},
+): Promise<ChatFallbackResult> {
+  const chatFn = opts.chatFn ?? providerChat;
+  const { value, providerId, model, attempts } = await runWithFallback(
+    candidates, feature, opts,
+    (candidate, m) => chatFn(toCallConfig(candidate, m), messages, { json: opts.json }));
+  return { result: value, providerId, model, attempts };
 }
 
 export interface EmbeddingsFallbackResult {
@@ -169,40 +266,13 @@ export async function embeddingsWithFallback(
   candidates: ProviderCandidate[], inputs: string[], opts: FallbackOptions = {},
 ): Promise<EmbeddingsFallbackResult> {
   const embeddingsFn = opts.embeddingsFn ?? providerEmbeddings;
-  const ordered = orderCandidates(candidates, 'embeddings');
-  const attempts: RoutingAttempt[] = [];
-  let lastError: unknown = null;
-  for (const { candidate, model, skipReason } of ordered) {
-    if (skipReason) {
-      const attempt: RoutingAttempt = { providerId: candidate.id, model: model || null, ok: false, code: skipReason, latencyMs: 0 };
-      attempts.push(attempt); opts.onAttempt?.(attempt);
-      continue;
-    }
-    const started = Date.now();
-    try {
-      const r = await embeddingsFn(toCallConfig(candidate, model), inputs);
-      const attempt: RoutingAttempt = { providerId: candidate.id, model, ok: true, latencyMs: Date.now() - started };
-      attempts.push(attempt); opts.onAttempt?.(attempt);
-      return { ...r, providerId: candidate.id, model, attempts };
-    } catch (err) {
-      lastError = err;
-      const attempt: RoutingAttempt = {
-        providerId: candidate.id, model, ok: false,
-        code: err instanceof AiProviderError ? err.code : 'ai_provider_error',
-        message: redactSecrets(String((err as Error)?.message ?? err), candidate.apiKey ? [candidate.apiKey] : []).slice(0, 300),
-        latencyMs: Date.now() - started,
-      };
-      attempts.push(attempt); opts.onAttempt?.(attempt);
-      // Anthropic has no embeddings API: that candidate can never serve
-      // embeddings, but the NEXT candidate might — keep going.
-      if (!isRetryableProviderError(err) && attempt.code !== 'ai_embeddings_unsupported') break;
-    }
-  }
-  if (!attempts.some((a) => a.code && !['inactive', 'monthly_quota_exhausted'].includes(a.code) && !a.code.startsWith('no_model'))) {
-    throw new AiRoutingError('ai_not_configured', 'no AI provider configured for embeddings', attempts);
-  }
-  const code = lastError instanceof AiProviderError ? lastError.code : 'ai_provider_error';
-  throw new AiRoutingError(code, 'all AI providers failed for embeddings', attempts);
+  // Anthropic has no embeddings API: that candidate can never serve
+  // embeddings, but the NEXT candidate might — keep going.
+  const { value, providerId, model, attempts } = await runWithFallback(
+    candidates, 'embeddings', opts,
+    (candidate, m) => embeddingsFn(toCallConfig(candidate, m), inputs),
+    ['ai_embeddings_unsupported']);
+  return { ...value, providerId, model, attempts };
 }
 
 // ----------------------------------------------------------- test connection
@@ -387,7 +457,12 @@ export class SseParser {
   }
 }
 
-export interface StreamDelta { delta: string; finishReason: string | null; done: boolean }
+export interface StreamDelta {
+  delta: string; finishReason: string | null; done: boolean;
+  /** Provider-reported usage when the stream includes it (stream_options
+   *  include_usage); absent = caller estimates, labelled as such. */
+  usage?: { inputTokens: number; outputTokens: number };
+}
 
 /** Parse one OpenAI-compatible SSE data payload. Returns null for noise. */
 export function parseOpenAiStreamData(data: string): StreamDelta | null {
@@ -401,8 +476,16 @@ export function parseOpenAiStreamData(data: string): StreamDelta | null {
   const deltaObj = (first?.delta ?? first?.message ?? {}) as Record<string, unknown>;
   const delta = typeof deltaObj.content === 'string' ? deltaObj.content : '';
   const finishReason = typeof first?.finish_reason === 'string' ? first.finish_reason : null;
-  if (!delta && !finishReason) return null;
-  return { delta, finishReason, done: false };
+  const usageRaw = json.usage as Record<string, unknown> | undefined;
+  const usage = usageRaw && (typeof usageRaw.prompt_tokens === 'number'
+    || typeof usageRaw.completion_tokens === 'number')
+    ? {
+      inputTokens: typeof usageRaw.prompt_tokens === 'number' ? usageRaw.prompt_tokens : 0,
+      outputTokens: typeof usageRaw.completion_tokens === 'number' ? usageRaw.completion_tokens : 0,
+    }
+    : undefined;
+  if (!delta && !finishReason && !usage) return null;
+  return { delta, finishReason, done: false, ...(usage ? { usage } : {}) };
 }
 
 export interface StreamOptions {
@@ -441,10 +524,19 @@ export async function* streamOpenAiCompatibleChat(
       body: JSON.stringify({
         model: cfg.model, messages, temperature: cfg.temperature,
         max_tokens: cfg.maxTokens, stream: true,
+        // Ask for a final usage chunk; providers that ignore it simply
+        // omit usage and the caller estimates (never invents exact counts).
+        stream_options: { include_usage: true },
       }),
-      signal: opts.signal ?? AbortSignal.timeout(opts.timeoutMs ?? 120_000),
+      // Caller cancellation AND the overall timeout both apply: a client
+      // disconnect must abort the provider fetch, and a hung provider must
+      // not hold the stream open forever.
+      signal: opts.signal
+        ? AbortSignal.any([opts.signal, AbortSignal.timeout(opts.timeoutMs ?? 120_000)])
+        : AbortSignal.timeout(opts.timeoutMs ?? 120_000),
     });
   } catch (err) {
+    if (opts.signal?.aborted) throw new AiProviderError('ai_cancelled', 'AI request cancelled');
     throw new AiProviderError('ai_provider_unreachable',
       `AI provider unreachable: ${redactSecrets(String((err as Error)?.message ?? err), cfg.apiKey ? [cfg.apiKey] : []).slice(0, 200)}`);
   }
@@ -458,7 +550,15 @@ export async function* streamOpenAiCompatibleChat(
   const reader = res.body.getReader();
   try {
     for (;;) {
-      const { done, value } = await reader.read();
+      let chunk: ReadableStreamReadResult<Uint8Array>;
+      try {
+        chunk = await reader.read();
+      } catch (err) {
+        if (opts.signal?.aborted) throw new AiProviderError('ai_cancelled', 'AI request cancelled');
+        throw new AiProviderError('ai_provider_unreachable',
+          `AI provider stream interrupted: ${redactSecrets(String((err as Error)?.message ?? err), cfg.apiKey ? [cfg.apiKey] : []).slice(0, 200)}`);
+      }
+      const { done, value } = chunk;
       const text = done ? decoder.decode() : decoder.decode(value, { stream: true });
       const events = done ? [...parser.push(text), ...parser.flush()] : parser.push(text);
       for (const event of events) {
@@ -469,6 +569,9 @@ export async function* streamOpenAiCompatibleChat(
       if (done) return;
     }
   } finally {
+    // Cancel (not just release) so an abandoned/cancelled stream closes
+    // the provider connection instead of draining in the background.
+    await reader.cancel().catch(() => undefined);
     reader.releaseLock();
   }
 }
@@ -488,6 +591,7 @@ export async function* streamChatWithFallback(
   const ordered = orderCandidates(candidates, feature);
   const attempts: RoutingAttempt[] = [];
   let lastError: unknown = null;
+  let calledAny = false;
   for (const { candidate, model, skipReason } of ordered) {
     const streamable = candidate.kind === 'openai' || candidate.kind === 'openai-compatible';
     const skip = skipReason ?? (streamable ? undefined : 'streaming_unsupported_for_kind');
@@ -496,13 +600,25 @@ export async function* streamChatWithFallback(
       attempts.push(attempt); opts.onAttempt?.(attempt);
       continue;
     }
+    if (opts.signal?.aborted) {
+      throw new AiRoutingError('ai_cancelled', 'AI request cancelled', attempts);
+    }
+    calledAny = true;
     const started = Date.now();
-    let yielded = false;
+    // Fallback is only honest BEFORE the first text delta reaches the
+    // client. A usage/finish-only chunk does not commit the stream.
+    let yieldedDelta = false;
     try {
       for await (const delta of streamOpenAiCompatibleChat(toCallConfig(candidate, model), messages, opts)) {
-        yielded = true;
+        if (delta.delta) yieldedDelta = true;
         yield { ...delta, providerId: candidate.id, model };
         if (delta.done) break;
+      }
+      if (!yieldedDelta) {
+        // Provider closed the stream without any text: retryable failure,
+        // the next candidate may still answer (nothing was sent yet that
+        // a client could have rendered as assistant text).
+        throw new AiProviderError('ai_provider_error', 'AI provider stream ended without any content');
       }
       const attempt: RoutingAttempt = { providerId: candidate.id, model, ok: true, latencyMs: Date.now() - started };
       attempts.push(attempt); opts.onAttempt?.(attempt);
@@ -516,12 +632,24 @@ export async function* streamChatWithFallback(
         latencyMs: Date.now() - started,
       };
       attempts.push(attempt); opts.onAttempt?.(attempt);
-      if (yielded) throw err;
+      if (yieldedDelta) throw err; // committed: mid-stream failure propagates
+      if (attempt.code === 'ai_cancelled' || opts.signal?.aborted) {
+        throw new AiRoutingError('ai_cancelled', 'AI request cancelled', attempts);
+      }
       if (!isRetryableProviderError(err)) break;
     }
   }
-  if (!attempts.some((a) => a.code && !['inactive', 'monthly_quota_exhausted', 'streaming_unsupported_for_kind'].includes(a.code) && !a.code.startsWith('no_model'))) {
-    throw new AiRoutingError('ai_not_configured', `no streamable AI provider configured for feature ${feature}`, attempts);
+  if (!calledAny) {
+    // Distinguish "configured but cannot stream" (client may fall back to
+    // the regular chat path) from "nothing configured at all".
+    const onlyUnsupported = attempts.length > 0
+      && attempts.every((a) => a.code === 'streaming_unsupported_for_kind');
+    throw new AiRoutingError(
+      onlyUnsupported ? 'ai_streaming_unsupported' : 'ai_not_configured',
+      onlyUnsupported
+        ? 'configured AI providers do not support streaming (openai/openai-compatible only)'
+        : `no streamable AI provider configured for feature ${feature}`,
+      attempts);
   }
   const code = lastError instanceof AiProviderError ? lastError.code : 'ai_provider_error';
   throw new AiRoutingError(code, `all streamable AI providers failed for feature ${feature}`, attempts);

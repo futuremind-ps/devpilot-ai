@@ -1,7 +1,7 @@
 'use client';
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
 import { useTranslations } from 'next-intl';
-import { ApiError, api } from '../../../lib/api';
+import { ApiError, api, apiFetch } from '../../../lib/api';
 import { useLocale } from '../../../lib/i18n';
 import type {
   AiConversation, AiMessage, AiProvider, AiProviderInput, AiProviderKind,
@@ -130,6 +130,9 @@ export default function AiSection({ workspaceId, role }: Props) {
   const [newConversationTitle, setNewConversationTitle] = useState('');
   const [messageDraft, setMessageDraft] = useState('');
   const [chatNotConfigured, setChatNotConfigured] = useState(false);
+  // Phase 10: SSE streaming mode for chat (POST .../ai/chat/stream).
+  const [streaming, setStreaming] = useState(false);
+  const [streamingText, setStreamingText] = useState<string | null>(null);
 
   const hasActiveProvider = providers.some((p) => p.isActive);
   const showNotConfiguredHint = providersLoaded && !hasActiveProvider;
@@ -574,21 +577,135 @@ export default function AiSection({ workspaceId, role }: Props) {
     } catch (e) { fail('chat', e); } finally { setBusy(''); }
   }
 
+  async function sendMessageRegular(content: string) {
+    const r = await api<{ userMessage: AiMessage; assistantMessage: AiMessage }>(
+      `/ai/conversations/${enc(selectedConversationId)}/messages`,
+      { method: 'POST', body: { content } },
+    );
+    setMessages((ms) => {
+      const ids = new Set(ms.map((m) => m.id));
+      return [...ms, ...[r.userMessage, r.assistantMessage].filter((m) => m && !ids.has(m.id))];
+    });
+  }
+
+  /**
+   * Phase 10 streaming send: POST /workspaces/:id/ai/chat/stream (SSE).
+   * Contract: body { conversationId, content }; events are `data:` lines of
+   * JSON — { delta } (also content/token/text) for chunks, { done: true }
+   * or event: done to finish, { error: { code, message } } / event: error
+   * on failure. Plain-text data lines are treated as deltas. On success the
+   * conversation is reloaded from the server (source of truth). If the
+   * stream fails before any chunk arrives (e.g. 404/501/503 while the
+   * endpoint is not built/configured), fall back to the regular send path
+   * with an explicit notice; a failure after partial output keeps the
+   * partial reply visible and does NOT resend (no duplicate message).
+   */
+  async function sendMessageStreaming(content: string) {
+    const res = await apiFetch(`/workspaces/${enc(workspaceId)}/ai/chat/stream`, {
+      method: 'POST',
+      body: { conversationId: selectedConversationId, content },
+    });
+    if (!res.ok || !res.body) {
+      const payload = (await res.json().catch(() => ({}))) as {
+        error?: { code?: string; message?: string };
+      };
+      throw new ApiError(
+        payload.error?.message ?? `Request failed (${res.status})`,
+        res.status, payload.error?.code,
+      );
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let received = '';
+    let streamError: ApiError | null = null;
+    setStreamingText('');
+    const handleEvent = (rawEvent: string) => {
+      let eventName = '';
+      const dataLines: string[] = [];
+      for (const line of rawEvent.split('\n')) {
+        if (line.startsWith('event:')) eventName = line.slice(6).trim();
+        else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+      }
+      const data = dataLines.join('\n');
+      if (!data || data === '[DONE]') return;
+      let parsed: Record<string, unknown> | null = null;
+      try { parsed = JSON.parse(data) as Record<string, unknown>; } catch { parsed = null; }
+      if (eventName === 'error' || parsed?.error) {
+        const e = (parsed?.error ?? {}) as { code?: string; message?: string };
+        streamError = new ApiError(e.message ?? data, 502, e.code);
+        return;
+      }
+      const delta = parsed
+        ? (parsed.delta ?? parsed.content ?? parsed.token ?? parsed.text)
+        : data;
+      if (typeof delta === 'string' && delta) {
+        received += delta;
+        setStreamingText(received);
+      }
+    };
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+        let idx = buffer.indexOf('\n\n');
+        while (idx >= 0) {
+          handleEvent(buffer.slice(0, idx));
+          buffer = buffer.slice(idx + 2);
+          idx = buffer.indexOf('\n\n');
+        }
+      }
+      if (buffer.trim()) handleEvent(buffer);
+    } finally {
+      reader.releaseLock();
+    }
+    if (streamError) {
+      // Tag whether partial output arrived so the caller can decide fallback.
+      (streamError as ApiError & { partial?: string }).partial = received || undefined;
+      throw streamError;
+    }
+    return received;
+  }
+
   async function sendMessage() {
     if (!selectedConversationId || !messageDraft.trim()) return;
+    const content = messageDraft.trim();
     clearTabMessages('chat');
     setBusy('chat-send');
     try {
-      const r = await api<{ userMessage: AiMessage; assistantMessage: AiMessage }>(
-        `/ai/conversations/${enc(selectedConversationId)}/messages`,
-        { method: 'POST', body: { content: messageDraft.trim() } },
-      );
-      setMessages((ms) => {
-        const ids = new Set(ms.map((m) => m.id));
-        return [...ms, ...[r.userMessage, r.assistantMessage].filter((m) => m && !ids.has(m.id))];
-      });
-      setMessageDraft('');
-      setChatNotConfigured(false);
+      if (streaming) {
+        try {
+          await sendMessageStreaming(content);
+          setMessageDraft('');
+          setChatNotConfigured(false);
+          await loadMessages(selectedConversationId).catch(() => {});
+        } catch (streamErr) {
+          const partial = (streamErr as { partial?: string }).partial;
+          if (partial) {
+            // Keep the partial reply; never resend (would duplicate).
+            setMessages((ms) => [...ms, {
+              id: `stream-partial-${Date.now()}`, role: 'assistant',
+              content: partial, createdAt: new Date().toISOString(),
+            }]);
+            setMessageDraft('');
+            setTabError('chat', t('ai.streamingFailed'));
+          } else if (streamErr instanceof ApiError && streamErr.code === 'ai_not_configured') {
+            throw streamErr;
+          } else {
+            setTabNotice('chat', t('ai.streamingFallback'));
+            await sendMessageRegular(content);
+            setMessageDraft('');
+            setChatNotConfigured(false);
+          }
+        } finally {
+          setStreamingText(null);
+        }
+      } else {
+        await sendMessageRegular(content);
+        setMessageDraft('');
+        setChatNotConfigured(false);
+      }
     } catch (e) { fail('chat', e); } finally { setBusy(''); }
   }
 
@@ -709,12 +826,12 @@ export default function AiSection({ workspaceId, role }: Props) {
       <p className="muted">{t('ai.subtitle')}</p>
       {!canUse && <p className="muted">{t('ai.viewerReadOnly')}</p>}
 
-      <div className="tabs" role="tablist">
+      <div className="tabs" role="group" aria-label={t('ai.title')}>
         {TABS.map((key) => (
           <button
             key={key}
             className="btn secondary"
-            role="tab"
+            type="button"
             aria-pressed={tab === key}
             onClick={() => setTab(key)}
           >
@@ -1563,6 +1680,28 @@ export default function AiSection({ workspaceId, role }: Props) {
                       }
                     }}
                   />
+                  <label className="check-row">
+                    <input
+                      type="checkbox" checked={streaming}
+                      onChange={(e) => setStreaming(e.target.checked)}
+                    />
+                    {t('ai.streaming')}
+                  </label>
+                  <p className="muted">{t('ai.streamingHint')}</p>
+                  {streamingText !== null && (
+                    <div
+                      aria-live="polite"
+                      style={{
+                        maxWidth: '85%', marginTop: 10, border: '1px solid var(--border)',
+                        borderRadius: 12, padding: '10px 14px',
+                      }}
+                    >
+                      <span className="badge">{t('ai.messageRole.assistant')}</span>
+                      <p style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', margin: '8px 0 0' }}>
+                        {streamingText || '…'}
+                      </p>
+                    </div>
+                  )}
                   <div className="row" style={{ marginTop: 10 }}>
                     <button
                       className="btn"

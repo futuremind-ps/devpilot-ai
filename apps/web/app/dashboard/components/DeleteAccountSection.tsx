@@ -34,7 +34,7 @@ export default function DeleteAccountSection({ onDeleted }: { onDeleted: () => v
   }
 
   return (
-    <section className="panel" aria-labelledby="delete-account-title">
+    <section className="panel" id="delete-account" aria-labelledby="delete-account-title">
       <h2 id="delete-account-title">{t('dashboard.deleteAccountTitle')}</h2>
       {!open ? (
         <button className="btn danger" onClick={() => setOpen(true)}>
@@ -44,7 +44,10 @@ export default function DeleteAccountSection({ onDeleted }: { onDeleted: () => v
         <>
           <p className="error" role="alert">{t('dashboard.deleteAccountWarning')}</p>
           <div className="row" style={{ flexWrap: 'wrap', gap: 8 }}>
+            <span>
+            <label htmlFor="delete-account-password">{t('dashboard.deleteAccountPassword')}</label>
             <input
+              id="delete-account-password"
               type="password"
               autoComplete="current-password"
               aria-label={t('dashboard.deleteAccountPassword')}
@@ -52,7 +55,11 @@ export default function DeleteAccountSection({ onDeleted }: { onDeleted: () => v
               value={password}
               onChange={(e) => setPassword(e.target.value)}
             />
+            </span>
+            <span>
+            <label htmlFor="delete-account-mfa">{t('dashboard.deleteAccountMfa')}</label>
             <input
+              id="delete-account-mfa"
               inputMode="numeric"
               autoComplete="one-time-code"
               aria-label={t('dashboard.deleteAccountMfa')}
@@ -61,6 +68,7 @@ export default function DeleteAccountSection({ onDeleted }: { onDeleted: () => v
               onChange={(e) => setMfaCode(e.target.value)}
               style={{ maxWidth: 220 }}
             />
+            </span>
           </div>
           {error && <p className="error" role="alert">{error}</p>}
           <div className="row" style={{ gap: 8, marginTop: 12 }}>

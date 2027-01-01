@@ -30,6 +30,11 @@ Pattern: `main`
   - Not required (report-only by policy): `SAST (Semgrep, report-only)`.
     Promote it to required after the first triage pass, together
     with dropping `continue-on-error` in the workflow.
+  - Not required yet (Phase 10): `Integration Phase 10 (pgvector +
+    Redis)` — its test-discovery step fails honestly until Phase 10
+    env-conditional tests land; make it required in the same change
+    that adds those tests. `A11y + Lighthouse (manual, report-only)`
+    is workflow_dispatch-only and never a required check.
 - [ ] Require conversation resolution before merging
 - [ ] Require signed commits *(optional but recommended; enable once
       every contributor has a signing key configured, otherwise it

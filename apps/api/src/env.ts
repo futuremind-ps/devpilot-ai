@@ -30,6 +30,23 @@ export interface ApiConfig {
   bodyLimitBytes: number;
   bodyLimitLargeBytes: number;
   platformAdminEmails: string[];
+  /** Phase 10: strict RLS context (unbound store ops default-deny). */
+  rlsRequireContext: boolean;
+}
+
+/**
+ * Phase 10 RLS strict-mode decision (single source of truth; prisma-store
+ * reads this): production defaults to strict — an unbound store operation
+ * is default-deny, never the transitional bypass fallback — and
+ * RLS_REQUIRE_CONTEXT=0 in production is a boot error (validateEnv), so the
+ * safe behaviour cannot be switched off silently. Outside production,
+ * RLS_REQUIRE_CONTEXT=1 opts into strict mode (tests/dev verification);
+ * unset/0 keeps the documented dev fallback.
+ */
+export function rlsRequireContext(env: EnvMap = process.env): boolean {
+  if (env.RLS_REQUIRE_CONTEXT === '1') return true;
+  if (env.RLS_REQUIRE_CONTEXT === '0') return false;
+  return env.NODE_ENV === 'production';
 }
 
 const PLACEHOLDER_MARKERS = [
@@ -111,6 +128,10 @@ export function validateEnv(env: EnvMap): string[] {
       !/^\d+$/.test(env.TRUST_PROXY)) {
     errors.push('TRUST_PROXY must be a non-negative integer (number of proxy hops to trust)');
   }
+  if (env.RLS_REQUIRE_CONTEXT !== undefined && env.RLS_REQUIRE_CONTEXT !== ''
+      && env.RLS_REQUIRE_CONTEXT !== '0' && env.RLS_REQUIRE_CONTEXT !== '1') {
+    errors.push('RLS_REQUIRE_CONTEXT must be "0" or "1" when set');
+  }
   for (const email of parseAdminEmails(env.PLATFORM_ADMIN_EMAILS)) {
     if (!EMAIL_RE.test(email)) errors.push('PLATFORM_ADMIN_EMAILS must be a comma-separated list of valid emails');
   }
@@ -165,6 +186,13 @@ export function validateEnv(env: EnvMap): string[] {
     errors.push('AI_ENCRYPTION_KEY is invalid/weak in production (use 64-char hex or base64-encoded 32 bytes)');
   }
 
+  // Phase 10: strict RLS context is the production default and cannot be
+  // opted out of — RLS_REQUIRE_CONTEXT=0 would restore the transitional
+  // bypass fallback for unbound operations (docs/phase10-refactor-rls.md).
+  if (env.RLS_REQUIRE_CONTEXT === '0') {
+    errors.push('RLS_REQUIRE_CONTEXT must not be "0" in production (strict tenant-context binding is mandatory; unset it or set "1")');
+  }
+
   if (origins.length === 0) {
     errors.push('CORS_ORIGINS is required in production (comma-separated explicit origins)');
   } else if (origins.includes('*')) {
@@ -214,5 +242,6 @@ export function loadConfig(env: EnvMap = process.env): ApiConfig {
     bodyLimitBytes: parseByteSize(env.BODY_LIMIT ?? '1mb') ?? 1024 ** 2,
     bodyLimitLargeBytes: parseByteSize(env.BODY_LIMIT_LARGE ?? '6mb') ?? 6 * 1024 ** 2,
     platformAdminEmails: parseAdminEmails(env.PLATFORM_ADMIN_EMAILS),
+    rlsRequireContext: rlsRequireContext(env),
   };
 }

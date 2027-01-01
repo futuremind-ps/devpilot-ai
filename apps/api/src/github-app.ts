@@ -65,10 +65,41 @@ export interface InstallationRepository {
 
 export interface AppInstallation {
   id: number;
+  /** GitHub account (user/org) numeric id the app is installed on. */
+  accountId: number | null;
   accountLogin: string | null;
   accountType: string | null;
   repositorySelection: string | null;
   suspendedAt: string | null;
+  /** Permissions/events as reported by GitHub (present on single fetch). */
+  permissions: Record<string, string>;
+  events: string[];
+  /** App id GitHub reports for this installation; must match our app. */
+  appId: number | null;
+}
+
+interface RawInstallation {
+  id: number;
+  app_id?: number;
+  account?: { id?: number; login?: string; type?: string } | null;
+  repository_selection?: string;
+  suspended_at?: string | null;
+  permissions?: Record<string, string>;
+  events?: string[];
+}
+
+function mapInstallation(i: RawInstallation): AppInstallation {
+  return {
+    id: i.id,
+    accountId: i.account?.id ?? null,
+    accountLogin: i.account?.login ?? null,
+    accountType: i.account?.type ?? null,
+    repositorySelection: i.repository_selection ?? null,
+    suspendedAt: i.suspended_at ?? null,
+    permissions: i.permissions ?? {},
+    events: i.events ?? [],
+    appId: i.app_id ?? null,
+  };
 }
 
 function base64Url(data: Buffer | string): string {
@@ -248,24 +279,59 @@ export class GithubAppClient {
     this.requireConfig();
     const out: AppInstallation[] = [];
     for (let page = 1; page <= 100; page += 1) {
-      const json = await this.api<Array<{
-        id: number;
-        account?: { login?: string; type?: string } | null;
-        repository_selection?: string;
-        suspended_at?: string | null;
-      }>>(`/app/installations?per_page=100&page=${page}`, { token: this.createAppJwt() });
-      for (const i of json) {
-        out.push({
-          id: i.id,
-          accountLogin: i.account?.login ?? null,
-          accountType: i.account?.type ?? null,
-          repositorySelection: i.repository_selection ?? null,
-          suspendedAt: i.suspended_at ?? null,
-        });
-      }
+      const json = await this.api<RawInstallation[]>(
+        `/app/installations?per_page=100&page=${page}`, { token: this.createAppJwt() });
+      for (const i of json) out.push(mapInstallation(i));
       if (json.length < 100) break;
     }
     return out;
+  }
+
+  /**
+   * Fetch ONE installation with the App JWT (GET /app/installations/{id}).
+   * Phase 10 ownership check before linking an installation to a workspace:
+   * this proves the installation exists under OUR app and reports the real
+   * account login/type/permissions — the caller must compare accountLogin
+   * against what the linking user claims and reject mismatches, and must
+   * check appId matches the configured app. It does NOT by itself prove
+   * the linking user controls the account; see
+   * verifyUserControlsInstallation for the strong check.
+   * A 404 from GitHub surfaces as GithubAppError with status 404.
+   */
+  async getInstallation(installationId: number): Promise<AppInstallation> {
+    this.requireConfig();
+    const json = await this.api<RawInstallation>(
+      `/app/installations/${installationId}`, { token: this.createAppJwt() });
+    return mapInstallation(json);
+  }
+
+  /** Configured app id (numeric string), or null when unconfigured. */
+  get appId(): string | null {
+    return this.config?.appId ?? null;
+  }
+
+  /**
+   * Strong ownership proof: with a GitHub USER token (OAuth, transient —
+   * never stored or logged by this client), ask GitHub which installations
+   * that user can access (GET /user/installations) and confirm the target
+   * installation is among them. Returns false on any non-2xx (bad/expired
+   * token proves nothing) instead of throwing, so callers fail closed.
+   */
+  async verifyUserControlsInstallation(userToken: string, installationId: number): Promise<boolean> {
+    this.requireConfig();
+    if (!userToken) return false;
+    for (let page = 1; page <= 100; page += 1) {
+      let json: { total_count?: number; installations?: Array<{ id: number }> };
+      try {
+        json = await this.api(`/user/installations?per_page=100&page=${page}`, { token: userToken });
+      } catch {
+        return false;
+      }
+      const list = json.installations ?? [];
+      if (list.some((i) => i.id === installationId)) return true;
+      if (list.length < 100) return false;
+    }
+    return false;
   }
 
   /** Repositories the installation can access (paginated, capped at 10k). */
@@ -392,4 +458,77 @@ export class WebhookReplayGuard {
   get size(): number {
     return this.seen.size;
   }
+}
+
+// ------------------------------------------------- Phase 10 webhook payloads
+
+export interface GithubWebhookRepositoryRef {
+  id: number;
+  name: string;
+  fullName: string;
+  private: boolean;
+}
+
+/** Normalized view of a GitHub App webhook delivery (pure parsing). */
+export interface ParsedGithubAppWebhook {
+  eventType: string;
+  action: string | null;
+  /** installation.id from the payload, null for non-App deliveries. */
+  installationId: number | null;
+  accountLogin: string | null;
+  accountId: number | null;
+  accountType: string | null;
+  repositorySelection: string | null;
+  permissions: Record<string, string> | null;
+  /** repository.full_name for repo-scoped events, else null. */
+  repositoryFullName: string | null;
+  repositoriesAdded: GithubWebhookRepositoryRef[];
+  repositoriesRemoved: GithubWebhookRepositoryRef[];
+}
+
+function repoRefs(v: unknown): GithubWebhookRepositoryRef[] {
+  if (!Array.isArray(v)) return [];
+  const out: GithubWebhookRepositoryRef[] = [];
+  for (const r of v as Array<Record<string, unknown>>) {
+    if (typeof r?.id === 'number' && typeof r?.full_name === 'string') {
+      out.push({
+        id: r.id,
+        name: typeof r.name === 'string' ? r.name : r.full_name.split('/').pop() ?? '',
+        fullName: r.full_name,
+        private: r.private === true,
+      });
+    }
+  }
+  return out;
+}
+
+/**
+ * Parse the routing-relevant fields of a GitHub App webhook payload.
+ * Signature verification stays with verifyGithubWebhookSignature; this
+ * only shapes already-verified JSON. Unknown/missing fields become null —
+ * the service decides (ignore vs apply), never guesses a tenant.
+ */
+export function parseGithubAppWebhook(
+  eventType: string, payload: Record<string, unknown>,
+): ParsedGithubAppWebhook {
+  const installation = (payload.installation ?? null) as Record<string, unknown> | null;
+  const account = (installation?.account ?? null) as Record<string, unknown> | null;
+  const repository = (payload.repository ?? null) as Record<string, unknown> | null;
+  return {
+    eventType,
+    action: typeof payload.action === 'string' ? payload.action : null,
+    installationId: typeof installation?.id === 'number' ? installation.id : null,
+    accountLogin: typeof account?.login === 'string' ? account.login : null,
+    accountId: typeof account?.id === 'number' ? account.id : null,
+    accountType: typeof account?.type === 'string' ? account.type : null,
+    repositorySelection: typeof payload.repository_selection === 'string'
+      ? payload.repository_selection
+      : typeof installation?.repository_selection === 'string'
+        ? installation.repository_selection : null,
+    permissions: installation?.permissions && typeof installation.permissions === 'object'
+      ? installation.permissions as Record<string, string> : null,
+    repositoryFullName: typeof repository?.full_name === 'string' ? repository.full_name : null,
+    repositoriesAdded: repoRefs(payload.repositories_added),
+    repositoriesRemoved: repoRefs(payload.repositories_removed),
+  };
 }

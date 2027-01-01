@@ -26,7 +26,9 @@ import {
 } from './types';
 import { LogEmailProvider, ResendEmailProvider, SendGridEmailProvider, SesEmailProvider } from './providers';
 import { SmtpEmailProvider } from './smtp';
-import { EmailDeliveryQueue, type DeliveryRecord, type EmailQueueOptions } from './queue';
+import { EmailDeliveryQueue, enqueueEmailJob, type DeliveryRecord, type EmailQueueOptions } from './queue';
+import type { Queue } from '../queues';
+import { queueFromEnv } from '../queues/worker';
 import { renderEmailTemplate, type EmailTemplateData, type EmailTemplateKind } from './templates';
 
 export * from './types';
@@ -185,5 +187,38 @@ export class EmailService {
     extra: Partial<EmailMessage> = {},
   ): DeliveryRecord {
     return this.queue.enqueue(this.buildTemplateMessage(kind, locale, to, data, extra));
+  }
+
+  private distributedQueue: Queue | null = null;
+
+  /** Attach the shared job queue (tests / explicit wiring). Without this,
+   *  enqueueTemplateQueued builds one from env on first use: Redis when
+   *  REDIS_URL is set, labelled in-memory otherwise (dev/test only). */
+  attachDistributedQueue(queue: Queue): void {
+    this.distributedQueue = queue;
+  }
+
+  /**
+   * Phase 10 (W8): queue a templated email for the worker process instead
+   * of the in-process delivery queue above. Auth mail keeps the synchronous
+   * in-process path (callers need the real outcome before withholding a
+   * token); non-urgent mail should use this. In production without
+   * REDIS_URL this throws QueueNotConfiguredError (503) — never a silent
+   * in-memory fallback. Returns 'queued', not 'sent': delivery happens in
+   * the worker and is not claimed here.
+   */
+  async enqueueTemplateQueued(
+    kind: EmailTemplateKind,
+    locale: EmailLocale,
+    to: EmailAddress | EmailAddress[],
+    data: EmailTemplateData = {},
+    extra: Partial<EmailMessage> = {},
+  ): Promise<{ jobId: string; deduped: boolean; backend: string; status: 'queued' }> {
+    if (!this.configured) throw new EmailNotConfiguredError(this.missing);
+    this.distributedQueue ??= queueFromEnv(process.env);
+    return enqueueEmailJob(
+      this.distributedQueue,
+      this.buildTemplateMessage(kind, locale, to, data, extra),
+    );
   }
 }

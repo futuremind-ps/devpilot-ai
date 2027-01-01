@@ -8,3 +8,9 @@ export {
   hybridSearch, buildCitations, buildRagContext,
 } from './search';
 export type { Bm25Options, HybridSearchOptions } from './search';
+export {
+  SUPPORTED_EMBEDDING_DIMENSIONS, embeddingColumnForDimension,
+  isSupportedEmbeddingDimension, vectorLiteral,
+  buildChunkEmbeddingUpsertSql, buildAnnSearchSql, PGVECTOR_PROBE_SQL,
+} from './pgvector';
+export type { SupportedEmbeddingDimension } from './pgvector';

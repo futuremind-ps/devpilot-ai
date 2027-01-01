@@ -4,6 +4,9 @@ All notable changes to this project. Format: [Keep a Changelog](https://keepacha
 
 ## [Unreleased]
 
+### Added (2027-01-01, Phase 10 — engineering completion, local only)
+- Controller split (13 domain controllers, 238 routes), RLS by-id lanes closed, strict production defaults + DB-role boot guard; real Passkeys/WebAuthn (501 removed) + data export + public delete-account page; GitHub App installation ownership binding; AI streaming/fallback/routing/hybrid wiring; pgvector migration with backfill (14 migrations); Redis-shaped queues + worker entrypoint; object storage + files API; Prometheus metrics/observability; admin tickets/system; external scanner execution; setup CLI; Docker/CI hardening, Dependabot, ESLint/Prettier configs. Tests 193 pass + 8 env-gated skipped; audit 76/24/10/8/5 of 123. Not pushed — owner approval pending. See PHASE_10_PROGRESS.md.
+
 ### Fixed (2027-01-01, pre-push CI gate check)
 - CI secret-scan gate would have failed on the Phase 9 tree: a fake PEM header literal in `apps/api/test/phase9-integrations.test.mjs` matched the gate's private-key pattern. The fixture is now assembled from parts; the verbatim CI grep passes and the suite stays 20/20. Lint-syntax, workflow/compose YAML, and root + mobile `npm ci --dry-run` also verified locally; audit/Docker/integration jobs still need the real GitHub run.
 

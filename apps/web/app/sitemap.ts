@@ -12,6 +12,7 @@ export default function sitemap(): MetadataRoute.Sitemap {
     ['/status', 0.6],
     ['/privacy', 0.4],
     ['/terms', 0.4],
+    ['/delete-account', 0.4],
     ['/login', 0.5],
     ['/register', 0.8],
   ];

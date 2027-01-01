@@ -1,4 +1,9 @@
 import { randomUUID } from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 import { connect as tlsConnect } from 'node:tls';
 import { HttpException } from '@nestjs/common';
 import type {
@@ -11,6 +16,7 @@ import {
   queryOsv, type FindingInput,
 } from './security-core';
 import type { Store, UserRecord } from './store';
+import { runWithSystemContext, runWithTenantContext } from './prisma-store';
 import { emitAutomationEvent } from './automation-engine';
 
 function fail(status: number, code: string, message: string): never {
@@ -35,19 +41,260 @@ const optInt = (v: unknown, field: string, min: number, max: number, fallback: n
   return v as number;
 };
 
-/** External scanner binaries are not bundled; reports are imported instead. */
-const TOOL_AVAILABILITY = {
-  semgrep: { available: false, importSupported: true },
-  trivy: { available: false, importSupported: true },
-  gitleaks: { available: false, importSupported: true },
-  zap: { available: false, importSupported: true },
-} as const;
+/* ------------------------------------------------------------------ */
+/* Phase 10 (W8): external scanner execution                            */
+/*                                                                     */
+/* Semgrep/Trivy/Gitleaks/ZAP binaries are NOT bundled. When a binary  */
+/* is present in PATH (or an operator sets SCANNER_<TOOL>_BIN) it is   */
+/* executed with execFile (no shell), in an isolated temp directory,   */
+/* with a timeout, an output cap, and a minimal environment (no app    */
+/* secrets are inherited). When it is absent the result is an         */
+/* explicit 'unavailable' — never an empty "clean" scan. Report       */
+/* import (importReport) remains available either way.                 */
+/* ------------------------------------------------------------------ */
+
+export type ScannerTool = 'semgrep' | 'trivy' | 'gitleaks' | 'zap';
+export const SCANNER_TOOLS: readonly ScannerTool[] = ['semgrep', 'trivy', 'gitleaks', 'zap'];
+
+const SCANNER_BINARIES: Record<ScannerTool, string[]> = {
+  semgrep: ['semgrep'],
+  trivy: ['trivy'],
+  gitleaks: ['gitleaks'],
+  zap: ['zap.sh', 'zaproxy', 'zap'],
+};
+
+export interface ScannerFile { path: string; content: string }
+export interface ScannerRunResult {
+  tool: ScannerTool;
+  status: 'completed' | 'unavailable' | 'failed' | 'timeout';
+  available: boolean;
+  /** Basename of the executed binary, or null when unavailable. */
+  binary: string | null;
+  findings: FindingInput[];
+  detail: string;
+  durationMs: number;
+  exitCode: number | null;
+}
+
+export interface ScannerRunOptions {
+  /** Environment for PATH lookup + child process (tests inject a fake PATH). */
+  env?: Record<string, string | undefined>;
+  timeoutMs?: number;
+  maxOutputBytes?: number;
+  /** ZAP only: explicit DAST target (SSRF-guarded; see executeExternalScanner). */
+  targetUrl?: string;
+}
+
+/** Resolve a scanner binary from SCANNER_<TOOL>_BIN or PATH. No shell. */
+export async function findScannerBinary(
+  tool: ScannerTool,
+  env: Record<string, string | undefined> = process.env,
+): Promise<string | null> {
+  const override = env[`SCANNER_${tool.toUpperCase()}_BIN`];
+  const candidates = override ? [override] : SCANNER_BINARIES[tool];
+  const pathDirs = (env.PATH ?? '').split(':').filter(Boolean);
+  for (const candidate of candidates) {
+    const paths = candidate.includes('/') ? [candidate] : pathDirs.map((d) => join(d, candidate));
+    for (const p of paths) {
+      try {
+        await access(p, fsConstants.X_OK);
+        return p;
+      } catch { /* keep looking */ }
+    }
+  }
+  return null;
+}
+
+export async function scannerAvailability(
+  env: Record<string, string | undefined> = process.env,
+): Promise<Record<ScannerTool, { available: boolean; importSupported: boolean; executionSupported: boolean }>> {
+  const entries = await Promise.all(SCANNER_TOOLS.map(async (tool) => [tool, {
+    available: (await findScannerBinary(tool, env)) !== null,
+    importSupported: true,
+    executionSupported: true,
+  }] as const));
+  return Object.fromEntries(entries) as Record<
+    ScannerTool, { available: boolean; importSupported: boolean; executionSupported: boolean }>;
+}
+
+const MAX_SCAN_FILES = 50;
+const MAX_SCAN_FILE_BYTES = 500_000;
+const MAX_SCAN_TOTAL_BYTES = 4_000_000;
+
+function scannerArgs(
+  tool: ScannerTool, dir: string, reportPath: string,
+  env: Record<string, string | undefined>, targetUrl?: string,
+): string[] {
+  switch (tool) {
+    case 'semgrep':
+      // --metrics=off + version-check disabled: no telemetry. The default
+      // 'auto' config may fetch rules from the Semgrep registry; operators
+      // who need fully offline scans set SEMGREP_CONFIG to a local rules
+      // path. The scanned files themselves never leave the temp dir.
+      return ['scan', '--json', '--metrics=off', '--quiet',
+        '--config', env.SEMGREP_CONFIG || 'auto', dir];
+    case 'trivy':
+      // --offline-scan: no vulnerability-DB download; if no local DB is
+      // present Trivy errors and the run is reported 'failed', not clean.
+      return ['fs', '--format', 'json', '--offline-scan', '--quiet',
+        '--scanners', 'vuln,secret', dir];
+    case 'gitleaks':
+      return ['detect', '--source', dir, '--no-git', '--report-format', 'json',
+        '--report-path', reportPath, '--exit-code', '0'];
+    case 'zap':
+      return ['-cmd', '-quickurl', targetUrl as string, '-quickout', reportPath];
+  }
+}
+
+/**
+ * Execute one external scanner over the supplied files (ZAP: over an
+ * explicit targetUrl). Safety: execFile without a shell, isolated temp
+ * dir (0700-ish via mkdtemp, files 0600, always removed), timeout +
+ * output cap, minimal child env (PATH/HOME/TMPDIR only — app secrets are
+ * never inherited), file paths sanitized against traversal.
+ *
+ * ZAP is DAST: it only runs when SECURITY_ZAP_ENABLED=1 AND a targetUrl
+ * is supplied AND the URL passes the SSRF guard (no private/metadata
+ * hosts). Otherwise ZAP reports 'unavailable' with the reason — there is
+ * no network traffic to any target by default.
+ */
+export async function executeExternalScanner(
+  tool: ScannerTool,
+  files: ScannerFile[],
+  opts: ScannerRunOptions = {},
+): Promise<ScannerRunResult> {
+  const started = Date.now();
+  const env = opts.env ?? process.env;
+  const base: Omit<ScannerRunResult, 'status' | 'detail'> = {
+    tool, available: false, binary: null, findings: [],
+    durationMs: 0, exitCode: null,
+  };
+  const done = (r: Partial<ScannerRunResult> & Pick<ScannerRunResult, 'status' | 'detail'>): ScannerRunResult => ({
+    ...base, ...r, durationMs: Date.now() - started,
+  });
+
+  if (tool === 'zap') {
+    if (env.SECURITY_ZAP_ENABLED !== '1') {
+      return done({ status: 'unavailable', detail: 'ZAP DAST execution is disabled (set SECURITY_ZAP_ENABLED=1 and supply an explicit targetUrl); ZAP report import remains available' });
+    }
+    if (!opts.targetUrl) {
+      return done({ status: 'unavailable', detail: 'ZAP requires an explicit targetUrl; no target is contacted by default' });
+    }
+    try {
+      await assertUrlAllowed(opts.targetUrl, false);
+    } catch (e) {
+      return done({ status: 'failed', detail: `ZAP target rejected by SSRF guard: ${(e as Error).message}` });
+    }
+  }
+
+  const binary = await findScannerBinary(tool, env);
+  if (!binary) {
+    return done({
+      status: 'unavailable',
+      detail: `${tool} binary not found in PATH (looked for ${SCANNER_BINARIES[tool].join(', ')}); install it or import a ${tool} report instead`,
+    });
+  }
+
+  const capped = files.slice(0, MAX_SCAN_FILES);
+  let total = 0;
+  for (const f of capped) {
+    total += Buffer.byteLength(f.content);
+    if (Buffer.byteLength(f.content) > MAX_SCAN_FILE_BYTES || total > MAX_SCAN_TOTAL_BYTES) {
+      return done({
+        status: 'failed', available: true, binary: basename(binary),
+        detail: `scan input exceeds limits (${MAX_SCAN_FILES} files, ${MAX_SCAN_FILE_BYTES} bytes/file, ${MAX_SCAN_TOTAL_BYTES} total)`,
+      });
+    }
+  }
+
+  const dir = await mkdtemp(join(tmpdir(), `devpilot-scan-${tool}-`));
+  const reportPath = join(dir, '.scanner-report.json');
+  try {
+    for (const f of capped) {
+      const rel = f.path.replace(/\\/g, '/').replace(/^\/+/, '');
+      const segments = rel.split('/').filter((s) => s && s !== '.' && s !== '..');
+      if (!segments.length) continue;
+      const dest = resolve(join(dir, ...segments));
+      if (!dest.startsWith(dir + sep)) continue; // traversal attempt: skip the file
+      await mkdir(dirname(dest), { recursive: true });
+      await writeFile(dest, f.content, { mode: 0o600 });
+    }
+    const timeoutMs = Math.min(600_000, Math.max(1_000, opts.timeoutMs
+      ?? Number(env.SCANNER_TIMEOUT_MS ?? 120_000) ?? 120_000));
+    const maxBuffer = opts.maxOutputBytes ?? 10 * 1024 * 1024;
+    const childEnv: Record<string, string> = {
+      PATH: env.PATH ?? '',
+      HOME: dir,
+      TMPDIR: dir,
+      SEMGREP_ENABLE_VERSION_CHECK: '0',
+      ...(env.SEMGREP_CONFIG ? { SEMGREP_CONFIG: env.SEMGREP_CONFIG } : {}),
+    };
+    const { stdout, exitCode, timedOut, spawnError } = await new Promise<{
+      stdout: string; exitCode: number | null; timedOut: boolean; spawnError: string | null;
+    }>((resolvePromise) => {
+      execFile(binary, scannerArgs(tool, dir, reportPath, env, opts.targetUrl), {
+        cwd: dir, timeout: timeoutMs, maxBuffer, env: childEnv, shell: false,
+        windowsHide: true,
+      }, (error, stdoutBuf) => {
+        const err = error as (Error & { code?: number | string; killed?: boolean; signal?: string }) | null;
+        resolvePromise({
+          stdout: stdoutBuf?.toString() ?? '',
+          exitCode: typeof err?.code === 'number' ? err.code : err ? null : 0,
+          timedOut: Boolean(err?.killed && err?.signal === 'SIGTERM'),
+          spawnError: err && typeof err.code === 'string' ? err.message : null,
+        });
+      });
+    });
+    if (timedOut) {
+      return done({
+        status: 'timeout', available: true, binary: basename(binary), exitCode,
+        detail: `${tool} exceeded the ${timeoutMs}ms timeout and was killed; no findings are claimed`,
+      });
+    }
+    if (spawnError) {
+      return done({
+        status: 'failed', available: true, binary: basename(binary), exitCode,
+        detail: `${tool} could not be executed: ${spawnError.slice(0, 300)}`,
+      });
+    }
+    // Gitleaks/ZAP write a report file; Semgrep/Trivy print JSON on stdout.
+    let rawReport: string | null = null;
+    if (tool === 'gitleaks' || tool === 'zap') {
+      rawReport = await readFile(reportPath, 'utf8').catch(() => null);
+    } else if (stdout.trim()) {
+      rawReport = stdout;
+    }
+    if (rawReport === null || !rawReport.trim()) {
+      return done({
+        status: 'failed', available: true, binary: basename(binary), exitCode,
+        detail: `${tool} produced no JSON report (exit ${exitCode ?? 'unknown'}); treating as failure, not as a clean scan`,
+      });
+    }
+    let findings: FindingInput[];
+    try {
+      findings = parseExternalReport(tool, rawReport);
+    } catch (e) {
+      return done({
+        status: 'failed', available: true, binary: basename(binary), exitCode,
+        detail: `${tool} report could not be parsed: ${(e as Error).message.slice(0, 300)}`,
+      });
+    }
+    return done({
+      status: 'completed', available: true, binary: basename(binary), exitCode,
+      findings,
+      detail: `${tool} executed locally (${basename(binary)}); ${findings.length} finding(s) normalized`,
+    });
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
 
 /**
  * Phase 5: security center + API monitoring. Honest limits: dependency data
  * comes from OSV at scan time (failure is surfaced, never reported as
  * "clean"), SAST/secret checks reuse the deterministic Phase 4 static engine,
- * external tools are report-import only, and monitors check only URLs the
+ * external tools execute only when their binary is present in PATH (Phase 10
+ * W8; otherwise explicit 'unavailable' + report import), and monitors check only URLs the
  * workspace owner configured (SSRF-guarded). No scan proves a system safe.
  */
 export class SecurityService {
@@ -62,7 +309,10 @@ export class SecurityService {
   ) {
     // Resume scheduled checks for enabled monitors (bounded, unref'd so
     // tests/processes can exit). In-memory store starts empty.
-    void this.store.listEnabledMonitors()
+    // Phase 10 RLS lane: boot-time sweep across all tenants has no
+    // session — explicit system lane (only id/schedule fields are used
+    // to arm timers; each check rebinds to its monitor's tenant).
+    void runWithSystemContext(() => this.store.listEnabledMonitors())
       .then((monitors) => { for (const m of monitors.slice(0, MAX_TIMERS)) this.schedule(m); })
       .catch(() => undefined);
   }
@@ -113,6 +363,13 @@ export class SecurityService {
     return { scan, findings };
   }
 
+  /** Phase 10 RLS lane: initial by-id discovery (scan/finding/monitor)
+   *  on the explicit system lane; callers gate on the discovered
+   *  workspaceId immediately after (404 for non-members). */
+  private async byId<T>(fn: () => Promise<T>): Promise<T> {
+    return runWithSystemContext(fn);
+  }
+
   async summary(user: UserRecord, workspaceId: string) {
     await this.gate(user.id, workspaceId, 'security:read');
     const findings = await this.store.listSecurityFindings(workspaceId, {});
@@ -125,7 +382,7 @@ export class SecurityService {
     }
     return {
       openBySeverity, byStatus, totalScans: scans.length,
-      criticalOpen: openBySeverity.critical, tools: TOOL_AVAILABILITY,
+      criticalOpen: openBySeverity.critical, tools: await scannerAvailability(),
     };
   }
 
@@ -215,13 +472,57 @@ export class SecurityService {
     });
   }
 
+  /**
+   * Phase 10 (W8): execute an external scanner binary when one is present
+   * in PATH (see executeExternalScanner). Unavailable/failed/timeout runs
+   * persist NO scan and return the explicit status — an absent binary must
+   * never look like a clean result. Completed runs persist like imports,
+   * with execution provenance in the summary. Also used by the worker's
+   * 'security-scan' job handler.
+   */
+  async runExternalScan(user: UserRecord, workspaceId: string, body: Record<string, unknown>) {
+    await this.gate(user.id, workspaceId, 'security:write');
+    const tool = str(body?.tool, 'tool', 30).toLowerCase();
+    if (!(SCANNER_TOOLS as readonly string[]).includes(tool)) {
+      fail(400, 'validation', 'tool must be one of: semgrep, trivy, gitleaks, zap');
+    }
+    const rawFiles = Array.isArray(body?.files) ? body.files : null;
+    const files: ScannerFile[] = rawFiles
+      ? rawFiles.slice(0, MAX_SCAN_FILES).map((f) => {
+          const file = f as Record<string, unknown>;
+          return { path: str(file?.path, 'files[].path', 300), content: str(file?.content, 'files[].content', 500_000) };
+        })
+      : body?.content !== undefined
+        ? [{ path: typeof body?.filename === 'string' ? body.filename.slice(0, 300) : 'pasted-code', content: str(body.content, 'content', 500_000) }]
+        : [];
+    if (tool !== 'zap' && !files.length) fail(400, 'validation', 'at least one file is required');
+    const result = await executeExternalScanner(tool as ScannerTool, files, {
+      targetUrl: typeof body?.targetUrl === 'string' ? body.targetUrl : undefined,
+    });
+    if (result.status !== 'completed') {
+      await this.audit(workspaceId, user.id, 'security.scan_unavailable', 'security_scan', null,
+        { tool, status: result.status, detail: result.detail.slice(0, 300) });
+      return {
+        status: result.status, tool, available: result.available,
+        detail: result.detail, scan: null, findings: [],
+      };
+    }
+    const scanType = tool === 'trivy' ? 'dependencies' : tool === 'zap' ? 'import' : 'code';
+    const persisted = await this.persistScan(user, workspaceId, scanType, tool, result.findings, {
+      tool, execution: 'binary', binary: result.binary, durationMs: result.durationMs,
+      exitCode: result.exitCode, files: files.map((f) => f.path),
+      note: `${tool} was executed by DevPilot in an isolated temp directory; findings were normalized from its JSON report.`,
+    });
+    return { status: 'completed', tool, available: true, detail: result.detail, ...persisted };
+  }
+
   async listScans(user: UserRecord, workspaceId: string) {
     await this.gate(user.id, workspaceId, 'security:read');
     return { scans: await this.store.listSecurityScans(workspaceId) };
   }
 
   async getScan(user: UserRecord, scanId: string) {
-    const scan = await this.store.findSecurityScan(scanId);
+    const scan = await this.byId(() => this.store.findSecurityScan(scanId));
     if (!scan) fail(404, 'not_found', 'scan not found');
     await this.gate(user.id, scan!.workspaceId, 'security:read');
     const findings = await this.store.listSecurityFindings(scan!.workspaceId, { scanId });
@@ -229,7 +530,7 @@ export class SecurityService {
   }
 
   async getSbom(user: UserRecord, scanId: string) {
-    const scan = await this.store.findSecurityScan(scanId);
+    const scan = await this.byId(() => this.store.findSecurityScan(scanId));
     if (!scan) fail(404, 'not_found', 'scan not found');
     await this.gate(user.id, scan!.workspaceId, 'security:read');
     if (scan!.scanType !== 'dependencies') fail(400, 'validation', 'SBOM is only available for dependency scans');
@@ -245,7 +546,7 @@ export class SecurityService {
   }
 
   async updateFinding(user: UserRecord, findingId: string, body: Record<string, unknown>) {
-    const finding = await this.store.findSecurityFinding(findingId);
+    const finding = await this.byId(() => this.store.findSecurityFinding(findingId));
     if (!finding) fail(404, 'not_found', 'finding not found');
     await this.gate(user.id, finding!.workspaceId, 'security:write');
     const status = body?.status;
@@ -260,7 +561,7 @@ export class SecurityService {
   }
 
   async createTaskFromFinding(user: UserRecord, findingId: string, body: Record<string, unknown>) {
-    const finding = await this.store.findSecurityFinding(findingId);
+    const finding = await this.byId(() => this.store.findSecurityFinding(findingId));
     if (!finding) fail(404, 'not_found', 'finding not found');
     await this.gate(user.id, finding!.workspaceId, 'security:write');
     await this.gate(user.id, finding!.workspaceId, 'task:write');
@@ -357,7 +658,7 @@ export class SecurityService {
   }
 
   private async ownedMonitor(user: UserRecord, monitorId: string, permission: string): Promise<ApiMonitor> {
-    const monitor = await this.store.findMonitor(monitorId);
+    const monitor = await this.byId(() => this.store.findMonitor(monitorId));
     if (!monitor) fail(404, 'not_found', 'monitor not found');
     await this.gate(user.id, monitor!.workspaceId, permission);
     return monitor!;
@@ -430,16 +731,28 @@ export class SecurityService {
     });
   }
 
-  /** Execute one check (manual or scheduled). SSRF-validates every hop. */
+  /** Execute one check (manual or scheduled). SSRF-validates every hop.
+   *  Phase 10 RLS lane: scheduled checks have no session, so the monitor
+   *  is discovered by id on the system lane and the check itself (writes,
+   *  incidents, notifications) then runs bound to that monitor's tenant
+   *  context — never on the bypass lane. Manual checkNow already gated
+   *  the caller; rebinding to the same workspace is a no-op there. */
   async runCheck(monitorId: string): Promise<MonitorCheck> {
     if (this.checking.has(monitorId)) {
-      const monitor = await this.store.findMonitor(monitorId);
+      const monitor = await this.byId(() => this.store.findMonitor(monitorId));
       return {
         id: randomUUID(), workspaceId: monitor?.workspaceId ?? '', monitorId,
         statusCode: null, responseMs: null, isUp: monitor?.status === 'up',
         error: 'check already in progress', checkedAt: now(),
       };
     }
+    const discovered = await this.byId(() => this.store.findMonitor(monitorId));
+    if (!discovered) fail(404, 'not_found', 'monitor not found');
+    return runWithTenantContext({ workspaceId: discovered!.workspaceId }, () =>
+      this.runCheckBound(monitorId));
+  }
+
+  private async runCheckBound(monitorId: string): Promise<MonitorCheck> {
     this.checking.add(monitorId);
     try {
       const monitor = await this.store.findMonitor(monitorId);
@@ -519,11 +832,21 @@ export class SecurityService {
     }
   }
 
-  /** Public status page: only monitors the workspace marked public. */
+  /** Public status page: only monitors the workspace marked public.
+   *  Phase 10 RLS lane: no session exists, so the workspace is resolved
+   *  by its public slug on the system lane (name/slug are the page's
+   *  public identity), then monitor/check reads run bound to that
+   *  tenant context with the isPublic filter applied in the service —
+   *  a private monitor is never exposed, and no other tenant is read. */
   async publicStatus(slug: string) {
-    const workspace = await this.store.findWorkspaceBySlug(slug);
+    const workspace = await runWithSystemContext(() => this.store.findWorkspaceBySlug(slug));
     if (!workspace) fail(404, 'not_found', 'status page not found');
-    const monitors = (await this.store.listMonitors(workspace!.id)).filter((m) => m.isPublic);
+    return runWithTenantContext({ workspaceId: workspace!.id }, () =>
+      this.publicStatusBound(workspace!));
+  }
+
+  private async publicStatusBound(workspace: { id: string; name: string; slug: string }) {
+    const monitors = (await this.store.listMonitors(workspace.id)).filter((m) => m.isPublic);
     const items = [];
     for (const m of monitors) {
       const stats = await this.withStats(m);
@@ -535,6 +858,6 @@ export class SecurityService {
     }
     const overall = items.some((i) => i.status === 'down') ? 'down'
       : items.length && items.every((i) => i.status === 'up') ? 'up' : 'degraded';
-    return { workspace: workspace!.name, slug: workspace!.slug, overall, monitors: items, generatedAt: now() };
+    return { workspace: workspace.name, slug: workspace.slug, overall, monitors: items, generatedAt: now() };
   }
 }

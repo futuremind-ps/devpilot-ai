@@ -9,15 +9,22 @@
 # dependencies and compiled output in `runtime`, running as the
 # unprivileged `node` user.
 #
-# NOTE: this image has NOT been built locally — the development
-# environment has no Docker. The manifest-only `npm ci` step was
-# simulated locally (dry-run) and is in sync; the full build must be
-# verified on a machine with Docker before any deployment.
+# NOTE: built and Trivy-scanned in CI (Phase 9, run #3 green); the
+# development environment itself has no Docker, so local builds are
+# still unverified here.
 #
-# Migrations are NOT run by this image and the Prisma CLI is not in it
-# (it is a devDependency, pruned below). Run `prisma migrate deploy`
-# from CI / an operator machine against the target DATABASE_URL before
-# starting a new API version. See infrastructure/README.md.
+# Migrations are NOT run by the runtime image and the Prisma CLI is
+# not in it (devDependency, pruned below). Phase 10 adds a separate
+# `migrator` stage (below) used by the compose `migrate` profile:
+#   docker build -f apps/api/Dockerfile --target migrator .
+# Run it against the target DATABASE_URL before starting a new API
+# version. See infrastructure/README.md.
+#
+# Base image pin policy (Phase 10): node:22-bookworm-slim floats
+# within the Node 22 line so Debian/Node security patches flow on
+# rebuild (the Trivy CRITICAL gate depends on it). Pin to an exact
+# 22.x.y + digest at release time if reproducibility is required;
+# Dependabot (docker ecosystem) proposes base-image updates.
 
 # syntax=docker/dockerfile:1
 
@@ -55,9 +62,26 @@ RUN npm run build -w @devpilot/shared \
     npx prisma generate --schema packages/database/prisma/schema.prisma \
  && npm run build -w @devpilot/api
 
-# Drop devDependencies (typescript, prisma CLI, @types/*, ...).
-# The generated Prisma client lives in node_modules/.prisma and
-# @prisma/client (a production dependency), so it survives the prune.
+# NOTE: no `npm prune` in this stage — the migrator stage below
+# needs the Prisma CLI. Pruning happens in the `prod-deps` stage.
+
+# --------------------------------------------------------------------
+# Migrator: builder tree (Prisma CLI + schema + generated client),
+# one-shot `prisma migrate deploy`. Never the default target — the
+# runtime stage below stays last so a plain `docker build` still
+# produces the API image. Runs as `node`; compose gives it a tmpfs
+# HOME//tmp and a read-only root filesystem.
+FROM builder AS migrator
+ENV NODE_ENV=production \
+    HOME=/tmp
+USER node
+CMD ["npx", "prisma", "migrate", "deploy", "--schema", "packages/database/prisma/schema.prisma"]
+
+# --------------------------------------------------------------------
+# Production dependencies only, for the runtime stage. The generated
+# Prisma client lives in node_modules/.prisma and @prisma/client
+# (a production dependency), so it survives the prune.
+FROM builder AS prod-deps
 RUN npm prune --omit=dev
 
 # --------------------------------------------------------------------
@@ -83,7 +107,7 @@ ENV NODE_ENV=production \
 # node_modules/@devpilot/shared -> ../../packages/shared), compiled
 # API, and the shared package it resolves at runtime.
 COPY --from=builder --chown=node:node /app/package.json ./package.json
-COPY --from=builder --chown=node:node /app/node_modules ./node_modules
+COPY --from=prod-deps --chown=node:node /app/node_modules ./node_modules
 COPY --from=builder --chown=node:node /app/apps/api/package.json ./apps/api/package.json
 COPY --from=builder --chown=node:node /app/apps/api/dist ./apps/api/dist
 COPY --from=builder --chown=node:node /app/packages/shared/package.json ./packages/shared/package.json

@@ -34,8 +34,9 @@ export default function Register() {
   }
 
   return (
-    <main className="wrap">
-      <nav className="nav">
+    <main className="wrap" id="main" tabIndex={-1}>
+      <a className="skip-link" href="#main">{t('marketing.nav.skip')}</a>
+      <nav className="nav" aria-label={t('marketing.nav.label')}>
         <Link className="logo" href="/">DevPilot <span>AI</span></Link>
         <button className="btn secondary" onClick={toggleLocale}>{t('common.toggleLanguage')}</button>
       </nav>

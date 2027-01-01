@@ -5,12 +5,20 @@ import type {
   FindingSeverity, KnowledgeCitation, Project, ProjectPlan, Task, TaskPriority, WorkspaceRole,
 } from '@devpilot/shared';
 import {
-  AiProviderError, UNTRUSTED_SYSTEM_RULE, aiEncryptionConfigured, assertSafeBaseUrl,
+  UNTRUSTED_SYSTEM_RULE, aiEncryptionConfigured, assertSafeBaseUrl,
   chunkText, cosineSimilarity, decryptApiKey, encryptApiKey, localEmbedding, parseJsonLoose,
-  providerChat, providerEmbeddings, redactSecrets, resolveBaseUrl, staticCodeReview, wrapUntrusted,
+  redactSecrets, resolveBaseUrl, staticCodeReview, wrapUntrusted,
   type AiCallConfig, type ChatMessage,
 } from './ai-core';
 import type { AiChunkRecord, AiProviderRecord, Store, UserRecord } from './store';
+import { runWithSystemContext } from './prisma-store';
+import {
+  AiRoutingError, chatWithFallback, embeddingsWithFallback, orderCandidates,
+  streamChatWithFallback, type ProviderCandidate, type RoutingAttempt,
+} from './ai-routing';
+import { RAG_SYSTEM_RULE, bm25Scores, buildRagContext } from './rag/search';
+import { isSupportedEmbeddingDimension } from './rag/pgvector';
+import type { RagChunk } from './rag/types';
 import { HttpException } from '@nestjs/common';
 
 // Same error envelope as DevPilotService.fail (kept local to avoid a cycle).
@@ -60,6 +68,27 @@ export class AiService {
     private readonly gate: Gate,
     private readonly audit: Audit,
   ) {}
+
+  /** Phase 10 RLS lane: initial by-id lookup to discover an entity's
+   *  workspace before the membership gate can bind a tenant context.
+   *  Explicit system lane; every caller gates on the discovered
+   *  workspaceId immediately after (404 for non-members) before exposing
+   *  anything — same pattern as DevPilotService.byId. */
+  private async byId<T>(fn: () => Promise<T>): Promise<T> {
+    return runWithSystemContext(fn);
+  }
+
+  /** Phase 10 (W7): shared tenant/RBAC gate + audit for the GitHub
+   *  installation service, which lives outside DevPilotService. Same
+   *  semantics as every AiService method: non-members 404, members
+   *  without the permission 403, tenant context bound after the gate. */
+  async requireWorkspacePermission(userId: string, workspaceId: string, permission: string) {
+    return this.gate(userId, workspaceId, permission);
+  }
+  async writeAudit(workspaceId: string | null, actorId: string | null, action: string,
+    entityType: string, entityId: string | null, metadata?: Record<string, unknown>) {
+    return this.audit(workspaceId, actorId, action, entityType, entityId, metadata);
+  }
 
   // ------------------------------------------------------------ providers
 
@@ -125,7 +154,7 @@ export class AiService {
   }
 
   private async providerFor(user: UserRecord, id: string, permission: string): Promise<AiProviderRecord> {
-    const record = await this.store.findAiProvider(id);
+    const record = await this.byId(() => this.store.findAiProvider(id));
     if (!record) fail(404, 'not_found', 'AI provider not found');
     await this.gate(user.id, record!.workspaceId, permission);
     return record!;
@@ -193,40 +222,116 @@ export class AiService {
     return { monthTokens, monthCostUsd: Math.round(monthCostUsd * 1e6) / 1e6, byFeature };
   }
 
-  private async resolveProvider(workspaceId: string, feature: AiFeature): Promise<ResolvedProvider | null> {
-    const providers = (await this.store.listAiProviders(workspaceId)).filter((p) => p.isActive);
-    for (const record of providers) {
-      const model = record.models[feature] ?? (feature !== 'embeddings' ? record.models.chat : undefined);
-      if (!model) continue;
-      if (record.kind !== 'ollama' && !record.apiKeyEnc) continue;
+  // ------------------------------------------------- provider routing (W7)
+  // Phase 10: every chat/embeddings path goes through ai-routing
+  // (priority order = provider creation order, per-feature model,
+  // quota-aware skips, retry + fallback on retryable errors, timeout,
+  // cancellation). Usage/cost is recorded for the WINNING provider only;
+  // failed attempts are audited (codes only, never keys/prompts).
+
+  private aiTimeoutMs(): number {
+    const v = Number(process.env.AI_PROVIDER_TIMEOUT_MS);
+    return Number.isFinite(v) && v > 0 ? Math.min(v, 600_000) : 60_000;
+  }
+  private aiMaxRetries(): number {
+    const v = Number(process.env.AI_PROVIDER_MAX_RETRIES);
+    return Number.isFinite(v) && v >= 0 ? Math.min(Math.floor(v), 5) : 1;
+  }
+
+  private async providerCandidates(workspaceId: string, feature: AiFeature): Promise<{
+    candidates: ProviderCandidate[]; records: Map<string, AiProviderRecord>;
+  }> {
+    const providers = await this.store.listAiProviders(workspaceId);
+    const needsUsage = providers.some((r) => r.monthlyTokenLimit !== null || r.monthlyCostLimitUsd !== null);
+    const usage = needsUsage ? await this.usageSummary(workspaceId) : null;
+    const records = new Map<string, AiProviderRecord>();
+    const candidates: ProviderCandidate[] = providers.map((record, index) => {
+      records.set(record.id, record);
       let apiKey: string | null = null;
+      let skipReason: string | undefined;
       if (record.apiKeyEnc) {
         try { apiKey = decryptApiKey(record.apiKeyEnc); }
-        catch { fail(503, 'ai_key_decrypt_failed', 'Stored AI API key cannot be decrypted (check AI_ENCRYPTION_KEY)'); }
+        catch { skipReason = 'ai_key_decrypt_failed'; }
+      } else if (record.kind !== 'ollama') {
+        skipReason = 'no_api_key';
       }
-      return { record, cfg: { kind: record.kind, baseUrl: record.baseUrl, apiKey, model, temperature: record.temperature, maxTokens: record.maxTokens } };
-    }
-    return null;
+      if (!skipReason && usage && record.monthlyCostLimitUsd !== null
+        && usage.monthCostUsd >= record.monthlyCostLimitUsd) {
+        skipReason = 'monthly_cost_quota_exhausted';
+      }
+      return {
+        id: record.id, kind: record.kind, baseUrl: record.baseUrl, apiKey,
+        models: record.models, temperature: record.temperature,
+        maxTokens: record.maxTokens, priority: index, isActive: record.isActive,
+        monthlyTokenLimit: record.monthlyTokenLimit,
+        usedTokensThisMonth: usage?.monthTokens ?? 0,
+        ...(skipReason ? { skipReason } : {}),
+      };
+    });
+    return { candidates, records };
   }
 
-  private async requireProvider(workspaceId: string, feature: AiFeature): Promise<ResolvedProvider> {
-    const resolved = await this.resolveProvider(workspaceId, feature);
-    if (!resolved) {
-      fail(503, 'ai_not_configured',
-        `No active AI provider with a model for "${feature}" (and an API key, unless ollama) is configured for this workspace`);
-    }
-    return resolved!;
+  /** Eligible (non-skipped) candidates for a feature, routing-ordered. */
+  private eligible(candidates: ProviderCandidate[], feature: AiFeature) {
+    return orderCandidates(candidates, feature).filter((o) => !o.skipReason);
   }
 
-  private async assertQuota(workspaceId: string, record: AiProviderRecord): Promise<void> {
-    if (record.monthlyTokenLimit === null && record.monthlyCostLimitUsd === null) return;
-    const usage = await this.usageSummary(workspaceId);
-    if (record.monthlyTokenLimit !== null && usage.monthTokens >= record.monthlyTokenLimit) {
-      fail(429, 'ai_quota_exceeded', `Monthly AI token limit reached (${usage.monthTokens}/${record.monthlyTokenLimit})`);
+  /**
+   * Pre-flight for paths that must fail before doing work (chat, stream):
+   * distinguishes not-configured (503) from quota-exhausted (429) and
+   * undecryptable keys (503), preserving the pre-Phase-10 error codes.
+   */
+  private assertEligible(candidates: ProviderCandidate[], feature: AiFeature): void {
+    const ordered = orderCandidates(candidates, feature);
+    if (ordered.some((o) => !o.skipReason)) return;
+    const skips = ordered.map((o) => o.skipReason ?? '');
+    if (skips.some((c) => c === 'monthly_quota_exhausted' || c === 'monthly_cost_quota_exhausted')) {
+      fail(429, 'ai_quota_exceeded', 'Monthly AI token/cost limit reached for every configured provider');
     }
-    if (record.monthlyCostLimitUsd !== null && usage.monthCostUsd >= record.monthlyCostLimitUsd) {
-      fail(429, 'ai_quota_exceeded', `Monthly AI cost limit reached ($${usage.monthCostUsd}/$${record.monthlyCostLimitUsd})`);
+    if (skips.length && skips.every((c) => c === 'ai_key_decrypt_failed')) {
+      fail(503, 'ai_key_decrypt_failed', 'Stored AI API key cannot be decrypted (check AI_ENCRYPTION_KEY)');
     }
+    fail(503, 'ai_not_configured',
+      `No active AI provider with a model for "${feature}" (and an API key, unless ollama) is configured for this workspace`);
+  }
+
+  private mapRoutingError(e: unknown): never {
+    if (e instanceof AiRoutingError) {
+      if (e.code === 'ai_not_configured') {
+        const quota = e.attempts.some((a) => a.code === 'monthly_quota_exhausted'
+          || a.code === 'monthly_cost_quota_exhausted');
+        if (quota) fail(429, 'ai_quota_exceeded', 'Monthly AI token/cost limit reached for every configured provider');
+        fail(503, 'ai_not_configured', e.message);
+      }
+      if (e.code === 'ai_streaming_unsupported') fail(503, e.code, e.message);
+      if (e.code === 'ai_cancelled') fail(499, e.code, 'AI request cancelled');
+      fail(e.code === 'ai_provider_rate_limited' ? 429 : 502, e.code, e.message);
+    }
+    throw e;
+  }
+
+  private async auditAttempts(workspaceId: string, userId: string, feature: AiFeature,
+    attempts: RoutingAttempt[]): Promise<void> {
+    const failed = attempts.filter((a) => !a.ok && a.code
+      && !a.code.startsWith('no_model') && a.code !== 'inactive' && a.code !== 'no_api_key');
+    if (!failed.length) return;
+    await this.audit(workspaceId, userId, 'ai.provider_fallback', 'ai_provider', null, {
+      feature,
+      attempts: attempts.map((a) => ({ providerId: a.providerId, model: a.model, ok: a.ok, code: a.code ?? null })),
+    });
+  }
+
+  private resolvedFor(records: Map<string, AiProviderRecord>, providerId: string, model: string,
+    candidates: ProviderCandidate[]): ResolvedProvider {
+    const record = records.get(providerId)!;
+    const candidate = candidates.find((c) => c.id === providerId);
+    return {
+      record,
+      cfg: {
+        kind: record.kind, baseUrl: record.baseUrl, apiKey: candidate?.apiKey ?? null,
+        model, temperature: record.temperature, maxTokens: record.maxTokens,
+      },
+    };
   }
 
   private async recordUsage(user: UserRecord, workspaceId: string, feature: AiFeature,
@@ -240,19 +345,51 @@ export class AiService {
     });
   }
 
-  /** Chat call with quota check before, usage recording after. */
+  /** Chat with provider fallback/routing, quota skips, usage recording.
+   *  Used by chat, code review, project manager and knowledge ask. */
   private async chat(user: UserRecord, workspaceId: string, feature: AiFeature,
-    messages: ChatMessage[], opts: { json?: boolean } = {}): Promise<{ text: string; resolved: ResolvedProvider }> {
-    const resolved = await this.requireProvider(workspaceId, feature);
-    await this.assertQuota(workspaceId, resolved.record);
+    messages: ChatMessage[], opts: { json?: boolean; signal?: AbortSignal } = {},
+  ): Promise<{ text: string; resolved: ResolvedProvider; attempts: RoutingAttempt[] }> {
+    const { candidates, records } = await this.providerCandidates(workspaceId, feature);
+    this.assertEligible(candidates, feature);
     try {
-      const result = await providerChat(resolved.cfg, messages, opts);
-      await this.recordUsage(user, workspaceId, feature, resolved, result.inputTokens, result.outputTokens, result.latencyMs);
-      return { text: result.text, resolved };
+      const { result, providerId, model, attempts } = await chatWithFallback(
+        candidates, feature as Exclude<AiFeature, 'embeddings'>, messages,
+        { json: opts.json, signal: opts.signal, timeoutMs: this.aiTimeoutMs(), maxRetries: this.aiMaxRetries() });
+      const resolved = this.resolvedFor(records, providerId, model, candidates);
+      await this.recordUsage(user, workspaceId, feature, resolved,
+        result.inputTokens, result.outputTokens, result.latencyMs);
+      await this.auditAttempts(workspaceId, user.id, feature, attempts);
+      return { text: result.text, resolved, attempts };
     } catch (e) {
-      if (e instanceof AiProviderError) fail(e.code === 'ai_provider_rate_limited' ? 429 : 502, e.code, e.message);
-      throw e;
+      if (e instanceof AiRoutingError) await this.auditAttempts(workspaceId, user.id, feature, e.attempts);
+      return this.mapRoutingError(e);
     }
+  }
+
+  /** Embeddings with provider fallback/routing + usage recording. */
+  private async embeddings(user: UserRecord, workspaceId: string, inputs: string[]): Promise<{
+    vectors: number[][]; model: string; resolved: ResolvedProvider; attempts: RoutingAttempt[];
+  }> {
+    const { candidates, records } = await this.providerCandidates(workspaceId, 'embeddings');
+    this.assertEligible(candidates, 'embeddings');
+    try {
+      const r = await embeddingsWithFallback(candidates, inputs,
+        { timeoutMs: this.aiTimeoutMs(), maxRetries: this.aiMaxRetries() });
+      const resolved = this.resolvedFor(records, r.providerId, r.model, candidates);
+      await this.recordUsage(user, workspaceId, 'embeddings', resolved, r.inputTokens, 0, r.latencyMs);
+      await this.auditAttempts(workspaceId, user.id, 'embeddings', r.attempts);
+      return { vectors: r.vectors, model: r.model, resolved, attempts: r.attempts };
+    } catch (e) {
+      if (e instanceof AiRoutingError) await this.auditAttempts(workspaceId, user.id, 'embeddings', e.attempts);
+      return this.mapRoutingError(e);
+    }
+  }
+
+  /** True when at least one provider could serve the feature right now. */
+  private async hasEligibleProvider(workspaceId: string, feature: AiFeature): Promise<boolean> {
+    const { candidates } = await this.providerCandidates(workspaceId, feature);
+    return this.eligible(candidates, feature).length > 0;
   }
 
   /**
@@ -297,10 +434,10 @@ export class AiService {
     let aiUsed = false; let aiError: string | null = null; let summary = '';
 
     const wantAi = body?.useAi !== false;
-    const resolved = wantAi ? await this.resolveProvider(workspaceId, 'code_review') : null;
-    if (wantAi && !resolved) {
+    const aiAvailable = wantAi ? await this.hasEligibleProvider(workspaceId, 'code_review') : false;
+    if (wantAi && !aiAvailable) {
       aiError = 'ai_not_configured: static findings only';
-    } else if (resolved) {
+    } else if (aiAvailable) {
       try {
         const result = await this.structured<{ summary: string; findings: CodeReviewFinding[] }>(
           user, workspaceId, 'code_review',
@@ -361,7 +498,7 @@ export class AiService {
   }
 
   async getCodeReview(user: UserRecord, id: string) {
-    const review = await this.store.findCodeReview(id);
+    const review = await this.byId(() => this.store.findCodeReview(id));
     if (!review) fail(404, 'not_found', 'code review not found');
     await this.gate(user.id, review!.workspaceId, 'ai:read');
     return { review };
@@ -397,7 +534,7 @@ export class AiService {
   }
 
   private async draftFor(user: UserRecord, id: string, permission: string) {
-    const draft = await this.store.findProjectDraft(id);
+    const draft = await this.byId(() => this.store.findProjectDraft(id));
     if (!draft) fail(404, 'not_found', 'project draft not found');
     await this.gate(user.id, draft!.workspaceId, permission);
     return draft!;
@@ -462,19 +599,17 @@ export class AiService {
 
     let method: 'provider' | 'local-hash' = 'local-hash';
     let vectors: number[][] | null = null;
+    let embeddingModel = 'local-hash-256';
     let embeddingNote: string | null = null;
-    const resolved = await this.resolveProvider(workspaceId, 'embeddings');
-    if (resolved) {
+    if (await this.hasEligibleProvider(workspaceId, 'embeddings')) {
       try {
-        await this.assertQuota(workspaceId, resolved.record);
-        const result = await providerEmbeddings(resolved.cfg, parts);
-        vectors = result.vectors; method = 'provider';
-        await this.recordUsage(user, workspaceId, 'embeddings', resolved, result.inputTokens, 0, result.latencyMs);
+        const result = await this.embeddings(user, workspaceId, parts);
+        vectors = result.vectors; method = 'provider'; embeddingModel = result.model;
       } catch (e) {
         embeddingNote = `provider embeddings failed (${redactSecrets(String((e as Error).message)).slice(0, 160)}); local-hash fallback used`;
       }
     }
-    if (!vectors) vectors = parts.map((p) => localEmbedding(p));
+    if (!vectors) { vectors = parts.map((part) => localEmbedding(part)); embeddingModel = 'local-hash-256'; }
 
     const document: AiDocument = {
       id: randomUUID(), workspaceId, title, chunkCount: parts.length,
@@ -483,11 +618,40 @@ export class AiService {
     const chunks: AiChunkRecord[] = parts.map((part, i) => ({
       id: randomUUID(), workspaceId, documentId: document.id, documentTitle: title,
       chunkIndex: i, content: part, embeddingMethod: method, embedding: vectors![i],
+      embeddingModel, embeddingDimension: vectors![i].length,
     }));
     await this.store.createAiDocument(document, chunks);
+
+    // Phase 10 (W7) pgvector path: mirror vectors into ChunkEmbedding
+    // when the backend supports it. Failure/absence never breaks ingest:
+    // the Json embedding stays as the labelled fallback.
+    const backend = await this.store.chunkEmbeddingBackend().catch(() => 'unavailable' as const);
+    let storedVectors = 0;
+    const dimension = vectors[0]?.length ?? 0;
+    if (isSupportedEmbeddingDimension(dimension)) {
+      for (const chunk of chunks) {
+        try {
+          const ok = await this.store.upsertChunkEmbedding({
+            id: randomUUID(), workspaceId, chunkId: chunk.id,
+            embeddingModel, embeddingMethod: method, dimension,
+            embedding: chunk.embedding, createdAt: now(), updatedAt: now(),
+          });
+          if (ok) storedVectors += 1;
+        } catch { /* counted below; fallback note covers it */ }
+      }
+    }
+    if (storedVectors < chunks.length) {
+      const reason = !isSupportedEmbeddingDimension(dimension)
+        ? `unsupported embedding dimension ${dimension} for pgvector columns`
+        : backend === 'unavailable'
+          ? 'pgvector extension/table unavailable'
+          : `only ${storedVectors}/${chunks.length} vectors stored`;
+      const note = `chunk embeddings kept in Json fallback (${reason}); ANN retrieval not active for this document`;
+      embeddingNote = embeddingNote ? `${embeddingNote}; ${note}` : note;
+    }
     await this.audit(workspaceId, user.id, 'ai.document.create', 'ai_document', document.id,
-      { title, chunks: parts.length, embeddingMethod: method });
-    return { document, embeddingNote };
+      { title, chunks: parts.length, embeddingMethod: method, embeddingModel, embeddingBackend: backend, storedVectors });
+    return { document, embeddingNote, embeddingBackend: backend, embeddingModel };
   }
 
   async listDocuments(user: UserRecord, workspaceId: string) {
@@ -496,7 +660,7 @@ export class AiService {
   }
 
   async deleteDocument(user: UserRecord, id: string) {
-    const document = await this.store.findAiDocument(id);
+    const document = await this.byId(() => this.store.findAiDocument(id));
     if (!document) fail(404, 'not_found', 'document not found');
     await this.gate(user.id, document!.workspaceId, 'ai:write');
     await this.store.deleteAiDocument(id); // chunks deleted with the document
@@ -504,65 +668,123 @@ export class AiService {
     return { deleted: true };
   }
 
-  private async searchChunks(user: UserRecord, workspaceId: string, query: string, limit: number): Promise<KnowledgeCitation[]> {
+  /**
+   * Hybrid retrieval (Phase 10 W7): BM25 (rag/search, tenant-filtered
+   * corpus only) fused with cosine. Cosine comes from the ANN backend
+   * (pgvector when available, in-memory mirror in dev/test) when it can
+   * answer for the query model; otherwise it is computed in memory over
+   * the stored Json vectors and the retrieval label says so explicitly.
+   * Tenant isolation: chunks are loaded for this workspace only, BM25
+   * statistics cover that subset only, and the ANN query carries the
+   * workspaceId predicate (plus RLS on Postgres).
+   */
+  private async searchChunks(user: UserRecord, workspaceId: string, query: string, limit: number): Promise<{
+    citations: Array<KnowledgeCitation & { bm25: number; cosine: number | null; embeddingMethod: string }>;
+    retrieval: string;
+  }> {
     const chunks = await this.store.listAiChunks(workspaceId);
-    if (!chunks.length) return [];
+    if (!chunks.length) return { citations: [], retrieval: 'empty-knowledge-base' };
+    const ragChunks: RagChunk[] = chunks.map((c) => ({
+      id: c.id, workspaceId: c.workspaceId, documentId: c.documentId,
+      chunkIndex: c.chunkIndex, content: c.content,
+      tokenEstimate: Math.ceil(c.content.length / 4),
+      embedding: c.embedding, embeddingMethod: c.embeddingMethod,
+      metadata: { heading: null, locator: null, format: 'text', title: c.documentTitle },
+    }));
+    const bm25 = bm25Scores(ragChunks, query);
+    const maxBm25 = Math.max(0, ...bm25.values());
+
+    // Query vectors: local-hash always; provider when the corpus has
+    // provider chunks (fallback chain + usage inside embeddings()).
     const localVector = localEmbedding(query);
     let providerVector: number[] | null = null;
-    if (chunks.some((c) => c.embeddingMethod === 'provider')) {
-      const resolved = await this.resolveProvider(workspaceId, 'embeddings');
-      if (resolved) {
-        try {
-          await this.assertQuota(workspaceId, resolved.record);
-          const result = await providerEmbeddings(resolved.cfg, [query]);
-          providerVector = result.vectors[0];
-          await this.recordUsage(user, workspaceId, 'embeddings', resolved, result.inputTokens, 0, result.latencyMs);
-        } catch { providerVector = null; }
-      }
+    let providerModel: string | null = null;
+    if (chunks.some((c) => c.embeddingMethod === 'provider')
+      && await this.hasEligibleProvider(workspaceId, 'embeddings')) {
+      try {
+        const result = await this.embeddings(user, workspaceId, [query]);
+        providerVector = result.vectors[0]; providerModel = result.model;
+      } catch { providerVector = null; providerModel = null; }
     }
-    return chunks
+
+    // ANN cosine when the backend can answer for the primary query model.
+    const backend = await this.store.chunkEmbeddingBackend().catch(() => 'unavailable' as const);
+    const annModel = providerVector && providerModel ? providerModel : 'local-hash-256';
+    const annVector = providerVector ?? localVector;
+    let annCosine: Map<string, number> | null = null;
+    if (isSupportedEmbeddingDimension(annVector.length)) {
+      const hits = await this.store.searchChunkEmbeddingsAnn({
+        workspaceId, embeddingModel: annModel, vector: annVector, limit: Math.max(limit * 4, 20),
+      }).catch(() => null);
+      if (hits) annCosine = new Map(hits.map((h) => [h.chunkId, h.cosine]));
+    }
+    const retrieval = annCosine
+      ? `${backend}-ann+bm25`
+      : `in-memory-hybrid-fallback (chunk embedding backend: ${backend})`;
+
+    const citations = chunks
       .map((c) => {
-        const qv = c.embeddingMethod === 'provider' ? providerVector : localVector;
-        const score = qv ? cosineSimilarity(qv, c.embedding) : 0;
+        const bm25Raw = bm25.get(c.id) ?? 0;
+        const bm25Norm = maxBm25 > 0 ? bm25Raw / maxBm25 : 0;
+        let cosine: number | null = annCosine?.get(c.id) ?? null;
+        if (cosine === null && !annCosine) {
+          const qv = c.embeddingMethod === 'provider' ? providerVector : localVector;
+          cosine = qv && qv.length === c.embedding.length
+            ? cosineSimilarity(qv, c.embedding) : null;
+        }
+        const score = 0.4 * bm25Norm + 0.6 * Math.max(0, cosine ?? 0);
         return {
           documentId: c.documentId, documentTitle: c.documentTitle, chunkId: c.id,
-          chunkIndex: c.chunkIndex, content: c.content, score: Math.round(score * 10000) / 10000,
-        } satisfies KnowledgeCitation;
+          chunkIndex: c.chunkIndex, content: c.content,
+          score: Math.round(score * 10000) / 10000,
+          bm25: Math.round(bm25Raw * 10000) / 10000,
+          cosine: cosine === null ? null : Math.round(cosine * 10000) / 10000,
+          embeddingMethod: c.embeddingMethod,
+        };
       })
-      .filter((c) => c.score > 0.01)
+      .filter((c) => c.score > 0 && (c.bm25 > 0 || (c.cosine ?? 0) > 0.05))
       .sort((a, b) => b.score - a.score)
       .slice(0, limit);
+    return { citations, retrieval };
   }
 
   async searchKnowledge(user: UserRecord, workspaceId: string, body: Record<string, unknown>) {
     await this.gate(user.id, workspaceId, 'ai:read');
     const query = str(body?.query, 'query', 2000);
     const limit = Math.min(20, Math.max(1, Math.round(optNum(body?.limit, 'limit', 1, 20) ?? 5)));
-    const results = await this.searchChunks(user, workspaceId, query, limit);
+    const { citations, retrieval } = await this.searchChunks(user, workspaceId, query, limit);
     const chunks = await this.store.listAiChunks(workspaceId);
     const methods = [...new Set(chunks.map((c) => c.embeddingMethod))];
-    return { results, method: methods.length ? methods.join('+') : 'local-hash' };
+    return { results: citations, method: methods.length ? methods.join('+') : 'local-hash', retrieval };
   }
 
   async askKnowledge(user: UserRecord, workspaceId: string, body: Record<string, unknown>) {
     await this.gate(user.id, workspaceId, 'ai:write');
     const query = str(body?.query, 'query', 2000);
-    const citations = await this.searchChunks(user, workspaceId, query, 5);
+    const { citations, retrieval } = await this.searchChunks(user, workspaceId, query, 5);
     if (!citations.length) {
-      return { answer: '', mode: 'extractive' as const, citations, note: 'no matching chunks in this workspace knowledge base' };
+      return { answer: '', mode: 'extractive' as const, citations, retrieval, note: 'no matching chunks in this workspace knowledge base' };
     }
-    const resolved = await this.resolveProvider(workspaceId, 'chat');
-    if (!resolved) {
+    if (!(await this.hasEligibleProvider(workspaceId, 'chat'))) {
       // Extractive answer: verbatim excerpts, clearly labelled, no invention.
       const answer = citations.map((c, i) => `[${i + 1}] (${c.documentTitle}) ${c.content.slice(0, 600)}`).join('\n\n');
-      return { answer, mode: 'extractive' as const, citations };
+      return { answer, mode: 'extractive' as const, citations, retrieval };
     }
-    const context = citations.map((c, i) => `[${i + 1}] ${c.documentTitle}:\n${c.content}`).join('\n\n');
+    const hits = citations.map((c) => ({
+      chunk: {
+        id: c.chunkId, workspaceId, documentId: c.documentId, chunkIndex: c.chunkIndex,
+        content: c.content, tokenEstimate: Math.ceil(c.content.length / 4),
+        metadata: { heading: null, locator: null, format: 'text' as const, title: c.documentTitle },
+      },
+      score: c.score, bm25: c.bm25, cosine: c.cosine,
+      embeddingMethod: c.embeddingMethod === 'provider' ? 'provider' as const : 'local-hash' as const,
+    }));
+    const { context } = buildRagContext(hits, { maxCharsPerChunk: 6000, maxTotalChars: 30_000 });
     const { text } = await this.chat(user, workspaceId, 'chat', [
-      { role: 'system', content: `${UNTRUSTED_SYSTEM_RULE}\nAnswer ONLY from the provided excerpts. Cite sources as [n]. If the excerpts do not answer the question, say so plainly.` },
-      { role: 'user', content: `Question: ${query}\n\nExcerpts:\n${wrapUntrusted('knowledge_base', context, 30_000)}` },
+      { role: 'system', content: `${RAG_SYSTEM_RULE}\nAnswer ONLY from the provided excerpts. Cite sources as [n]. If the excerpts do not answer the question, say so plainly.` },
+      { role: 'user', content: `Question: ${query}\n\nExcerpts:\n${context}` },
     ]);
-    return { answer: text, mode: 'ai' as const, citations };
+    return { answer: text, mode: 'ai' as const, citations, retrieval };
   }
 
   // ------------------------------------------------------------------- chat
@@ -584,7 +806,7 @@ export class AiService {
   }
 
   private async conversationFor(user: UserRecord, id: string, permission: string): Promise<AiConversation> {
-    const conversation = await this.store.findAiConversation(id);
+    const conversation = await this.byId(() => this.store.findAiConversation(id));
     // Conversations are private to their owner, even inside a workspace.
     if (!conversation || conversation.userId !== user.id) fail(404, 'not_found', 'conversation not found');
     await this.gate(user.id, conversation!.workspaceId, permission);
@@ -604,9 +826,10 @@ export class AiService {
       id: randomUUID(), workspaceId: conversation.workspaceId, conversationId: id,
       role: 'user', content, createdAt: now(),
     };
-    // Require a provider before persisting anything, so a 503 leaves no
-    // half-written conversation behind.
-    await this.requireProvider(conversation.workspaceId, 'chat');
+    // Require an eligible provider before persisting anything, so a
+    // 503/429 leaves no half-written conversation behind.
+    const { candidates } = await this.providerCandidates(conversation.workspaceId, 'chat');
+    this.assertEligible(candidates, 'chat');
     const { text } = await this.chat(user, conversation.workspaceId, 'chat', [
       { role: 'system', content: `${UNTRUSTED_SYSTEM_RULE}\nYou are the DevPilot AI assistant for a software team. Be concise and practical. You cannot execute code, merge, push, or change data — say so if asked.` },
       ...history.map((m) => ({ role: m.role === 'assistant' ? 'assistant' as const : 'user' as const, content: m.content })),
@@ -622,6 +845,138 @@ export class AiService {
     if (conversation.title === 'New conversation') conversation.title = content.slice(0, 80);
     await this.store.updateAiConversation(conversation);
     return { conversation, userMessage, assistantMessage };
+  }
+
+  // ------------------------------------------------------- streaming (W7)
+  /**
+   * SSE chat stream, split in two phases so the controller can return a
+   * normal JSON error envelope BEFORE any SSE header is sent:
+   *  1. prepareChatStream — gate, conversation ownership, validation and
+   *     provider pre-flight (ai_not_configured / quota / streaming
+   *     unsupported are explicit HTTP errors here, never mid-stream).
+   *  2. runChatStream — emits {delta} events, then exactly one terminal
+   *     {done} or {error} event via the emit callback. Provider fallback
+   *     happens only before the first delta (ai-routing guarantee).
+   * Messages are persisted server-side: the user message once the first
+   * delta arrives, the assistant message (redacted accumulated text) on
+   * completion — and the partial assistant text if the stream fails or
+   * the client disconnects after deltas, so a reload matches what the
+   * user actually saw. Usage/cost recorded for the winning provider;
+   * token counts are provider-reported when the stream includes usage,
+   * otherwise estimated from text length (same honesty rule as ai-core).
+   */
+  async prepareChatStream(user: UserRecord, workspaceId: string, body: Record<string, unknown>) {
+    await this.gate(user.id, workspaceId, 'ai:write');
+    const conversationId = str(body?.conversationId, 'conversationId', 200);
+    const content = str(body?.content, 'content', 8000);
+    const conversation = await this.byId(() => this.store.findAiConversation(conversationId));
+    // Private to its owner AND bound to the path workspace: 404 otherwise.
+    if (!conversation || conversation.userId !== user.id || conversation.workspaceId !== workspaceId) {
+      fail(404, 'not_found', 'conversation not found');
+    }
+    const { candidates, records } = await this.providerCandidates(workspaceId, 'chat');
+    this.assertEligible(candidates, 'chat');
+    const streamable = this.eligible(candidates, 'chat')
+      .some((o) => o.candidate.kind === 'openai' || o.candidate.kind === 'openai-compatible');
+    if (!streamable) {
+      fail(503, 'ai_streaming_unsupported',
+        'configured AI providers do not support streaming (openai/openai-compatible only); use the regular chat endpoint');
+    }
+    const history = (await this.store.listAiMessages(conversationId)).slice(-20);
+    return { conversation: conversation!, content, history, candidates, records };
+  }
+
+  async runChatStream(
+    user: UserRecord,
+    prepared: Awaited<ReturnType<AiService['prepareChatStream']>>,
+    emit: (event: Record<string, unknown>) => void,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const { conversation, content, history, candidates, records } = prepared;
+    const workspaceId = conversation.workspaceId;
+    const started = Date.now();
+    const userMessage: AiMessage = {
+      id: randomUUID(), workspaceId, conversationId: conversation.id,
+      role: 'user', content, createdAt: now(),
+    };
+    let userPersisted = false;
+    let accumulated = '';
+    let providerId: string | null = null;
+    let model: string | null = null;
+    let usage: { inputTokens: number; outputTokens: number } | null = null;
+    const exactSecrets = candidates.map((c) => c.apiKey).filter((k): k is string => Boolean(k));
+    const persistPartial = async (): Promise<boolean> => {
+      if (!userPersisted) return false;
+      const text = redactSecrets(accumulated, exactSecrets);
+      if (!text) return false;
+      await this.store.createAiMessage({
+        id: randomUUID(), workspaceId, conversationId: conversation.id,
+        role: 'assistant', content: text, createdAt: now(),
+      });
+      conversation.updatedAt = now();
+      await this.store.updateAiConversation(conversation);
+      return true;
+    };
+    try {
+      const messages: ChatMessage[] = [
+        { role: 'system', content: `${UNTRUSTED_SYSTEM_RULE}\nYou are the DevPilot AI assistant for a software team. Be concise and practical. You cannot execute code, merge, push, or change data — say so if asked.` },
+        ...history.map((m) => ({ role: m.role === 'assistant' ? 'assistant' as const : 'user' as const, content: m.content })),
+        { role: 'user', content },
+      ];
+      for await (const delta of streamChatWithFallback(candidates, 'chat', messages, {
+        signal, timeoutMs: Math.max(this.aiTimeoutMs(), 120_000),
+      })) {
+        if (delta.usage && delta.providerId === providerId) usage = delta.usage;
+        if (!delta.delta) continue;
+        if (!userPersisted) {
+          await this.store.createAiMessage(userMessage);
+          userPersisted = true;
+          providerId = delta.providerId; model = delta.model;
+        }
+        accumulated += delta.delta;
+        // Per-delta redaction of exact provider keys; a secret split
+        // across deltas can still slip through live display, which is
+        // why the persisted text is redacted over the full accumulation.
+        emit({ delta: redactSecrets(delta.delta, exactSecrets) });
+      }
+      const text = redactSecrets(accumulated, exactSecrets);
+      const assistantMessage: AiMessage = {
+        id: randomUUID(), workspaceId, conversationId: conversation.id,
+        role: 'assistant', content: text, createdAt: now(),
+      };
+      await this.store.createAiMessage(assistantMessage);
+      conversation.updatedAt = now();
+      if (conversation.title === 'New conversation') conversation.title = content.slice(0, 80);
+      await this.store.updateAiConversation(conversation);
+      if (providerId && model) {
+        const resolved = this.resolvedFor(records, providerId, model, candidates);
+        const inputTokens = usage?.inputTokens
+          || Math.ceil(messages.reduce((a, m) => a + m.content.length, 0) / 4);
+        const outputTokens = usage?.outputTokens || Math.ceil(text.length / 4);
+        await this.recordUsage(user, workspaceId, 'chat', resolved,
+          inputTokens, outputTokens, Date.now() - started);
+      }
+      emit({
+        done: true, conversationId: conversation.id,
+        userMessageId: userMessage.id, assistantMessageId: assistantMessage.id,
+        providerId, model, usageEstimated: !usage,
+      });
+    } catch (e) {
+      const persistedPartial = await persistPartial().catch(() => false);
+      if (signal?.aborted) return; // client gone: nothing to emit to
+      const code = e instanceof AiRoutingError ? e.code
+        : (e as { code?: string })?.code ?? 'ai_provider_error';
+      if (e instanceof AiRoutingError) {
+        await this.auditAttempts(workspaceId, user.id, 'chat', e.attempts).catch(() => undefined);
+      }
+      emit({
+        error: {
+          code,
+          message: redactSecrets(String((e as Error)?.message ?? e), exactSecrets).slice(0, 300),
+        },
+        persistedPartial,
+      });
+    }
   }
 }
 

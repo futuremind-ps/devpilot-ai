@@ -54,6 +54,23 @@ export interface AuthDeliveryRecord {
   id: string; userId: string | null; purpose: AuthTokenPurpose; channel: string;
   status: string; createdAt: string;
 }
+// Phase 10 passkeys/WebAuthn. credentialId/publicKey are base64url strings
+// (publicKey = SPKI DER); transports is a string array here and a JSON-array
+// string in Prisma (docs/phase10-schema.md). The public key is not a secret
+// but is still never serialized to clients (metadata-only API shapes).
+export type PasskeyPurpose = 'registration' | 'authentication';
+export interface PasskeyCredentialRecord {
+  id: string; userId: string; credentialId: string; publicKey: string;
+  counter: number; transports: string[] | null;
+  name: string | null; deviceName: string | null; aaguid: string | null;
+  deviceType: string | null; backedUp: boolean; backupEligible: boolean;
+  publicKeyAlgorithm: number | null;
+  lastUsedAt: string | null; createdAt: string; updatedAt: string;
+}
+export interface PasskeyChallengeRecord {
+  id: string; userId: string | null; challenge: string; purpose: PasskeyPurpose;
+  credentialId: string | null; expiresAt: string; usedAt: string | null; createdAt: string;
+}
 export type InvitationStatus = 'pending' | 'accepted' | 'expired' | 'revoked';
 export interface InvitationRecord {
   id: string; workspaceId: string; email: string; role: WorkspaceRole;
@@ -78,7 +95,58 @@ export interface AiChunkRecord {
   id: string; workspaceId: string; documentId: string; documentTitle: string;
   chunkIndex: number; content: string; embeddingMethod: 'provider' | 'local-hash';
   embedding: number[];
+  // Phase 10 (W7): embedding provenance (DocumentChunk.embeddingModel /
+  // embeddingDimension). Optional for pre-Phase-10 rows/fixtures.
+  embeddingModel?: string | null;
+  embeddingDimension?: number | null;
 }
+
+// ---------------------------------------------------------------------------
+// Phase 10 (W7): GitHub App installation mapping + chunk embeddings.
+// Separate section by design (parallel workers add passkey/file sections).
+// installationId/accountId are decimal STRINGS here (BigInt in Prisma;
+// serialized explicitly in API JSON per docs/phase10-schema.md §2).
+export type GithubInstallationStatus = 'ACTIVE' | 'SUSPENDED' | 'REMOVED';
+export interface GithubInstallationRecord {
+  id: string; workspaceId: string;
+  /** GitHub numeric installation id, decimal string. Globally unique. */
+  installationId: string;
+  accountId: string | null;
+  accountLogin: string;
+  accountType: 'USER' | 'ORGANIZATION';
+  permissions: Record<string, string>;
+  events: string[];
+  /** GitHub repository_selection: 'all' | 'selected' | null. */
+  repositorySelection: string | null;
+  status: GithubInstallationStatus;
+  suspendedAt: string | null;
+  removedAt: string | null;
+  linkedById: string | null;
+  linkedAt: string;
+  lastEventAt: string | null;
+  createdAt: string; updatedAt: string;
+}
+/** Repository row plus its GitHub App installation link (Phase 10 FK).
+ *  The shared Repository shape is unchanged; this is the store-level row. */
+export type RepositoryRecord = Repository & { githubInstallationId?: string | null };
+
+/** One ChunkEmbedding row (pgvector table / in-memory mirror). */
+export interface ChunkEmbeddingRecord {
+  id: string; workspaceId: string; chunkId: string;
+  embeddingModel: string;
+  embeddingMethod: 'provider' | 'local-hash';
+  dimension: number;
+  embedding: number[];
+  createdAt: string; updatedAt: string;
+}
+export interface ChunkAnnHit {
+  chunkId: string; documentId: string; documentTitle: string;
+  chunkIndex: number; content: string; cosine: number;
+}
+/** Where chunk vectors actually live. 'unavailable' = DATABASE_URL set
+ *  but pgvector extension/table missing: callers keep the labelled
+ *  Json/in-memory fallback and must not claim ANN retrieval. */
+export type ChunkEmbeddingBackend = 'pgvector' | 'in-memory' | 'unavailable';
 export type { AiCodeReview, AiConversation, AiDocument, AiFeatureModels, AiMessage, AiProjectDraft };
 
 // Phase 6 business/collaboration entities share one typed repository
@@ -123,6 +191,34 @@ export interface PlatformCounts {
   automations: number; automationsActive: number;
 }
 
+// Phase 10 (W8): object-storage file metadata (Prisma StoredFile) and
+// support tickets (Prisma SupportTicket). scanStatus 'unavailable' is the
+// explicit no-scanner state — never reported as 'clean'. Prisma has no
+// UNAVAILABLE enum value, so it persists as SKIPPED + scanDetails.status
+// and is mapped back on read (see prisma-store.ts).
+export type StoredFileScanStatus = 'pending' | 'clean' | 'infected' | 'failed' | 'skipped' | 'unavailable';
+export type StoredFileProvider = 'local' | 's3' | 'r2' | 'minio';
+export interface StoredFileRecord {
+  id: string; workspaceId: string; storageKey: string; bucket: string | null;
+  provider: StoredFileProvider; originalName: string | null; mimeType: string;
+  sizeBytes: number; checksumSha256: string | null; uploadedById: string | null;
+  scanStatus: StoredFileScanStatus; scannedAt: string | null;
+  scanDetails: Record<string, unknown> | null; purpose: string | null;
+  metadata: Record<string, unknown>; deletedAt: string | null;
+  createdAt: string; updatedAt: string;
+}
+
+export type SupportTicketStatus = 'open' | 'in_progress' | 'waiting' | 'resolved' | 'closed';
+export type SupportTicketPriority = 'low' | 'medium' | 'high' | 'urgent';
+export interface SupportTicketRecord {
+  id: string; workspaceId: string; requesterId: string; assigneeId: string | null;
+  subject: string; body: string; status: SupportTicketStatus;
+  priority: SupportTicketPriority; category: string | null; source: string;
+  tags: string[]; firstResponseAt: string | null; lastReplyAt: string | null;
+  slaDueAt: string | null; resolvedAt: string | null; closedAt: string | null;
+  createdAt: string; updatedAt: string;
+}
+
 /** Phase 9 account deletion plan, decided by the service after password/MFA
  *  re-entry and the sole-owner policy check (409 there, never here). The
  *  store executes it atomically where the backend allows (one Prisma
@@ -154,8 +250,23 @@ export interface DeleteAccountResult {
  * so the API runs/tests locally without a database — data is lost on restart
  * and it must never be used for real tenants.
  */
+/** Phase 10: result of the startup DB-role safety check (prisma-store). */
+export interface DatabaseRoleCheck {
+  role: string;
+  isSuperuser: boolean;
+  bypassRls: boolean;
+  /** Tables in the public schema owned by the connecting role. */
+  ownedTables: number;
+  /** True only when RLS policies actually constrain this role. */
+  safe: boolean;
+  reasons: string[];
+}
+
 export interface Store {
   readonly kind: string;
+  /** Postgres only: inspect the connecting role (owner/BYPASSRLS/superuser
+   *  would silently defeat RLS). Absent on the in-memory store. */
+  checkDatabaseRole?(): Promise<DatabaseRoleCheck>;
   createUser(u: UserRecord): Promise<void>;
   findUserByEmail(email: string): Promise<UserRecord | undefined>;
   findUserById(id: string): Promise<UserRecord | undefined>;
@@ -175,6 +286,22 @@ export interface Store {
   listOAuthAccounts(userId: string): Promise<OAuthAccountRecord[]>;
   createOAuthAccount(a: OAuthAccountRecord): Promise<void>;
   createAuthDelivery(d: AuthDeliveryRecord): Promise<void>;
+  // Phase 10 passkeys. Challenge consumption is atomic single-use: it only
+  // succeeds for an unused, unexpired challenge of the same purpose bound to
+  // userId (or, when allowAnonymousUser, also an unbound discoverable-login
+  // challenge). Returns the consumed row, or undefined on replay/expiry.
+  createPasskeyChallenge(c: PasskeyChallengeRecord): Promise<void>;
+  consumePasskeyChallenge(challenge: string, purpose: PasskeyPurpose, userId: string, allowAnonymousUser: boolean, at: string): Promise<PasskeyChallengeRecord | undefined>;
+  /** Opportunistic cleanup of expired challenges (called on options). */
+  prunePasskeyChallenges(at: string): Promise<number>;
+  createPasskeyCredential(c: PasskeyCredentialRecord): Promise<void>;
+  listPasskeyCredentials(userId: string): Promise<PasskeyCredentialRecord[]>;
+  findPasskeyCredentialByCredentialId(credentialId: string): Promise<PasskeyCredentialRecord | undefined>;
+  /** Delete only if owned by userId (revocation). */
+  deletePasskeyCredential(userId: string, id: string): Promise<boolean>;
+  /** Compare-and-swap on the stored counter so a replayed/cloned assertion
+   *  racing the legitimate one cannot both succeed. False = lost the race. */
+  updatePasskeyCredentialUse(id: string, expectedCounter: number, counter: number, backedUp: boolean, at: string): Promise<boolean>;
   listSessions(userId: string): Promise<SessionRecord[]>;
   findSessionById(id: string): Promise<SessionRecord | undefined>;
   /** Revoke all sessions except one family (the caller's current session). */
@@ -237,11 +364,11 @@ export interface Store {
   // Phase 3: source-control integrations (read-only sync)
   upsertIntegration(i: Integration): Promise<Integration>;
   listIntegrations(workspaceId: string): Promise<Integration[]>;
-  upsertRepository(r: Repository): Promise<Repository>;
-  findRepository(id: string): Promise<Repository | undefined>;
-  listRepositories(workspaceId: string): Promise<Repository[]>;
-  findRepositoriesByFullName(provider: RepoProvider, fullName: string): Promise<Repository[]>;
-  updateRepository(r: Repository): Promise<void>;
+  upsertRepository(r: RepositoryRecord): Promise<RepositoryRecord>;
+  findRepository(id: string): Promise<RepositoryRecord | undefined>;
+  listRepositories(workspaceId: string): Promise<RepositoryRecord[]>;
+  findRepositoriesByFullName(provider: RepoProvider, fullName: string): Promise<RepositoryRecord[]>;
+  updateRepository(r: RepositoryRecord): Promise<void>;
   deleteRepository(id: string): Promise<void>;
   upsertBranch(b: RepoBranch): Promise<void>;
   listBranches(repositoryId: string): Promise<RepoBranch[]>;
@@ -334,6 +461,48 @@ export interface Store {
    *  ownership where planned, and anonymizes the user row into a tombstone
    *  (deletedAt set). Audit rows are retained with the email scrubbed. */
   deleteAccount(userId: string, plan: DeleteAccountPlan): Promise<DeleteAccountResult>;
+  // Phase 10 (W7): GitHub App installation mapping. Callers gate
+  // owner/admin (members:manage) before these; findByInstallationId is a
+  // system-lane discovery lookup (webhook routing / 409 check) whose
+  // result must never leak the owning workspace to another tenant.
+  /** Insert; rejects when installationId is already bound (unique). */
+  createGithubInstallation(r: GithubInstallationRecord): Promise<void>;
+  findGithubInstallationByInstallationId(installationId: string): Promise<GithubInstallationRecord | undefined>;
+  listGithubInstallations(workspaceId: string): Promise<GithubInstallationRecord[]>;
+  updateGithubInstallation(r: GithubInstallationRecord): Promise<void>;
+  /** Hard-unlink (owner/admin action). Webhook removal keeps a REMOVED
+   *  row for audit instead — see updateGithubInstallation. */
+  deleteGithubInstallation(id: string): Promise<void>;
+  /** Null Repository.githubInstallationId for every repo of this
+   *  installation row; returns how many were unlinked. */
+  unlinkRepositoriesFromGithubInstallation(githubInstallationRowId: string): Promise<number>;
+  listRepositoriesByGithubInstallation(githubInstallationRowId: string): Promise<RepositoryRecord[]>;
+  // Phase 10 (W7): chunk embeddings (pgvector when available).
+  chunkEmbeddingBackend(): Promise<ChunkEmbeddingBackend>;
+  /** Upsert one vector; false when the backend/dimension cannot store it
+   *  (caller keeps the labelled fallback, ingest never breaks). */
+  upsertChunkEmbedding(r: ChunkEmbeddingRecord): Promise<boolean>;
+  /** Tenant-aware ANN cosine search; null when ANN is unavailable
+   *  (caller falls back to in-memory hybrid, labelled). */
+  searchChunkEmbeddingsAnn(q: {
+    workspaceId: string; embeddingModel: string; vector: number[]; limit: number;
+  }): Promise<ChunkAnnHit[] | null>;
+  // Phase 10 (W8): stored files + support tickets. Callers gate membership
+  // (files) / platform-admin allowlist (admin ticket queue) before these;
+  // by-id reads are checked against the gated workspaceId in the service.
+  createStoredFile(f: StoredFileRecord): Promise<void>;
+  findStoredFile(id: string): Promise<StoredFileRecord | undefined>;
+  /** Non-deleted files of one workspace, newest first. */
+  listStoredFiles(workspaceId: string): Promise<StoredFileRecord[]>;
+  updateStoredFile(f: StoredFileRecord): Promise<void>;
+  /** Quota usage: SUM(sizeBytes) of non-deleted files in the workspace. */
+  storedFileUsageBytes(workspaceId: string): Promise<number>;
+  createSupportTicket(t: SupportTicketRecord): Promise<void>;
+  findSupportTicket(id: string): Promise<SupportTicketRecord | undefined>;
+  /** Filter by workspace and/or status; newest first. Admin queue passes
+   *  no workspaceId (platform lane); requester lists pass workspaceId. */
+  listSupportTickets(filter: { workspaceId?: string; requesterId?: string; status?: SupportTicketStatus; limit?: number }): Promise<SupportTicketRecord[]>;
+  updateSupportTicket(t: SupportTicketRecord): Promise<void>;
 }
 
 export class InMemoryStore implements Store {
@@ -353,7 +522,7 @@ export class InMemoryStore implements Store {
   private dependencies = new Map<string, TaskDependency>();
   private notifications = new Map<string, AppNotification>();
   private integrations = new Map<string, Integration>();
-  private repositories = new Map<string, Repository>();
+  private repositories = new Map<string, RepositoryRecord>();
   private branches = new Map<string, RepoBranch>();
   private commits = new Map<string, Omit<RepoCommit, 'taskIds'>>();
   private commitTaskLinks: Array<{ commitId: string; taskId: string; workspaceId: string }> = [];
@@ -383,6 +552,13 @@ export class InMemoryStore implements Store {
   private recoveryCodes = new Map<string, RecoveryCodeRecord>();
   private oauthAccounts = new Map<string, OAuthAccountRecord>();
   private authDeliveries: AuthDeliveryRecord[] = [];
+  private passkeyCredentials = new Map<string, PasskeyCredentialRecord>();
+  private passkeyChallenges = new Map<string, PasskeyChallengeRecord>();
+  private storedFiles = new Map<string, StoredFileRecord>();
+  private supportTickets = new Map<string, SupportTicketRecord>();
+  // Phase 10 (W7) in-memory mirrors (dev/test only, like the rest).
+  private githubInstallations = new Map<string, GithubInstallationRecord>();
+  private chunkEmbeddings = new Map<string, ChunkEmbeddingRecord>();
 
   async createUser(u: UserRecord) { this.users.set(u.id, u); }
   async updateUser(u: UserRecord) { this.users.set(u.id, { ...u }); }
@@ -420,6 +596,45 @@ export class InMemoryStore implements Store {
   }
   async createOAuthAccount(a: OAuthAccountRecord) { this.oauthAccounts.set(a.id, { ...a }); }
   async createAuthDelivery(d: AuthDeliveryRecord) { this.authDeliveries.push({ ...d }); }
+  async createPasskeyChallenge(c: PasskeyChallengeRecord) { this.passkeyChallenges.set(c.id, { ...c }); }
+  async consumePasskeyChallenge(challenge: string, purpose: PasskeyPurpose, userId: string, allowAnonymousUser: boolean, at: string) {
+    // Single-threaded check-and-set: no await between check and mutation,
+    // so concurrent consumes cannot both win (Prisma uses one UPDATE).
+    const row = [...this.passkeyChallenges.values()].find((c) => c.challenge === challenge);
+    if (!row || row.purpose !== purpose || row.usedAt) return undefined;
+    if (new Date(row.expiresAt).getTime() <= new Date(at).getTime()) return undefined;
+    if (row.userId !== userId && !(allowAnonymousUser && row.userId === null)) return undefined;
+    row.usedAt = at;
+    return { ...row };
+  }
+  async prunePasskeyChallenges(at: string) {
+    let n = 0;
+    for (const [k, c] of [...this.passkeyChallenges.entries()]) {
+      if (new Date(c.expiresAt).getTime() <= new Date(at).getTime()) { this.passkeyChallenges.delete(k); n++; }
+    }
+    return n;
+  }
+  async createPasskeyCredential(c: PasskeyCredentialRecord) { this.passkeyCredentials.set(c.id, { ...c }); }
+  async listPasskeyCredentials(userId: string) {
+    return [...this.passkeyCredentials.values()].filter((c) => c.userId === userId)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt)).map((c) => ({ ...c }));
+  }
+  async findPasskeyCredentialByCredentialId(credentialId: string) {
+    const c = [...this.passkeyCredentials.values()].find((x) => x.credentialId === credentialId);
+    return c ? { ...c } : undefined;
+  }
+  async deletePasskeyCredential(userId: string, id: string) {
+    const c = this.passkeyCredentials.get(id);
+    if (!c || c.userId !== userId) return false;
+    this.passkeyCredentials.delete(id);
+    return true;
+  }
+  async updatePasskeyCredentialUse(id: string, expectedCounter: number, counter: number, backedUp: boolean, at: string) {
+    const c = this.passkeyCredentials.get(id);
+    if (!c || c.counter !== expectedCounter) return false;
+    c.counter = counter; c.backedUp = backedUp; c.lastUsedAt = at; c.updatedAt = at;
+    return true;
+  }
   async listSessions(userId: string) {
     return [...this.sessions.values()].filter((s) => s.userId === userId)
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt)).map((s) => ({ ...s }));
@@ -651,7 +866,14 @@ export class InMemoryStore implements Store {
   }
   async deleteAiDocument(id: string) {
     this.aiDocuments.delete(id);
-    for (const [k, c] of [...this.aiChunks.entries()]) if (c.documentId === id) this.aiChunks.delete(k);
+    for (const [k, c] of [...this.aiChunks.entries()]) {
+      if (c.documentId === id) {
+        this.aiChunks.delete(k);
+        for (const [ek, e] of [...this.chunkEmbeddings.entries()]) {
+          if (e.chunkId === k) this.chunkEmbeddings.delete(ek);
+        }
+      }
+    }
   }
   async listAiChunks(workspaceId: string) { return [...this.aiChunks.values()].filter((x) => x.workspaceId === workspaceId); }
   async createAiConversation(c: AiConversation) { this.aiConversations.set(c.id, c); }
@@ -805,6 +1027,40 @@ export class InMemoryStore implements Store {
     return this.audit.filter((a) => a.action.startsWith('admin.')).slice(-limit).reverse();
   }
 
+  // Phase 10 (W8): stored files + support tickets (in-memory mirror).
+  async createStoredFile(f: StoredFileRecord) { this.storedFiles.set(f.id, structuredClone(f)); }
+  async findStoredFile(id: string) {
+    const f = this.storedFiles.get(id);
+    return f ? structuredClone(f) : undefined;
+  }
+  async listStoredFiles(workspaceId: string) {
+    return [...this.storedFiles.values()]
+      .filter((f) => f.workspaceId === workspaceId && !f.deletedAt)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .map((f) => structuredClone(f));
+  }
+  async updateStoredFile(f: StoredFileRecord) { this.storedFiles.set(f.id, structuredClone(f)); }
+  async storedFileUsageBytes(workspaceId: string) {
+    return [...this.storedFiles.values()]
+      .filter((f) => f.workspaceId === workspaceId && !f.deletedAt)
+      .reduce((sum, f) => sum + f.sizeBytes, 0);
+  }
+  async createSupportTicket(t: SupportTicketRecord) { this.supportTickets.set(t.id, structuredClone(t)); }
+  async findSupportTicket(id: string) {
+    const t = this.supportTickets.get(id);
+    return t ? structuredClone(t) : undefined;
+  }
+  async listSupportTickets(filter: { workspaceId?: string; requesterId?: string; status?: SupportTicketStatus; limit?: number }) {
+    return [...this.supportTickets.values()]
+      .filter((t) => (!filter.workspaceId || t.workspaceId === filter.workspaceId)
+        && (!filter.requesterId || t.requesterId === filter.requesterId)
+        && (!filter.status || t.status === filter.status))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .slice(0, filter.limit ?? 100)
+      .map((t) => structuredClone(t));
+  }
+  async updateSupportTicket(t: SupportTicketRecord) { this.supportTickets.set(t.id, structuredClone(t)); }
+
   /** Phase 9 account deletion (in-memory mirror of the Prisma transaction). */
   async deleteAccount(userId: string, plan: DeleteAccountPlan): Promise<DeleteAccountResult> {
     const sole = new Set(plan.soleWorkspaceIds);
@@ -821,6 +1077,8 @@ export class InMemoryStore implements Store {
     for (const [k, t] of [...this.authTokens.entries()]) if (t.userId === userId) this.authTokens.delete(k);
     for (const [k, c] of [...this.recoveryCodes.entries()]) if (c.userId === userId) this.recoveryCodes.delete(k);
     for (const [k, a] of [...this.oauthAccounts.entries()]) if (a.userId === userId) this.oauthAccounts.delete(k);
+    for (const [k, c] of [...this.passkeyCredentials.entries()]) if (c.userId === userId) this.passkeyCredentials.delete(k);
+    for (const [k, c] of [...this.passkeyChallenges.entries()]) if (c.userId === userId) this.passkeyChallenges.delete(k);
     this.loginEvents = this.loginEvents.filter((e) => e.userId !== userId && e.email !== plan.originalEmail);
     this.authDeliveries = this.authDeliveries.filter((d) => d.userId !== userId);
     for (const [k, n] of [...this.notifications.entries()]) if (n.userId === userId) this.notifications.delete(k);
@@ -844,6 +1102,13 @@ export class InMemoryStore implements Store {
     // itself stays (tombstone actor), as documented in the policy.
     for (const t of this.tasks.values()) if (t.assigneeId === userId) t.assigneeId = null;
     for (const c of this.comments.values()) if (c.authorId === userId) c.authorName = 'Deleted user';
+    // Phase 10 (W8): mirror Prisma — own tickets erased, assignments and
+    // file-uploader links nulled (shared-workspace files stay).
+    for (const [k, t] of [...this.supportTickets.entries()]) {
+      if (t.requesterId === userId) this.supportTickets.delete(k);
+      else if (t.assigneeId === userId) t.assigneeId = null;
+    }
+    for (const f of this.storedFiles.values()) if (f.uploadedById === userId) f.uploadedById = null;
     for (const [k, c] of [...this.aiConversations.entries()]) {
       if (c.userId === userId) {
         this.aiConversations.delete(k);
@@ -888,6 +1153,83 @@ export class InMemoryStore implements Store {
     };
   }
 
+  // Phase 10 (W7): GitHub installation mapping + chunk embeddings
+  // (in-memory mirror; PrismaStore is the production implementation).
+  async createGithubInstallation(r: GithubInstallationRecord) {
+    if ([...this.githubInstallations.values()].some((x) => x.installationId === r.installationId)) {
+      throw new Error('github_installation_already_linked');
+    }
+    this.githubInstallations.set(r.id, structuredClone(r));
+  }
+  async findGithubInstallationByInstallationId(installationId: string) {
+    const r = [...this.githubInstallations.values()].find((x) => x.installationId === installationId);
+    return r ? structuredClone(r) : undefined;
+  }
+  async listGithubInstallations(workspaceId: string) {
+    return [...this.githubInstallations.values()]
+      .filter((x) => x.workspaceId === workspaceId)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+      .map((r) => structuredClone(r));
+  }
+  async updateGithubInstallation(r: GithubInstallationRecord) {
+    this.githubInstallations.set(r.id, structuredClone(r));
+  }
+  async deleteGithubInstallation(id: string) {
+    this.githubInstallations.delete(id);
+    await this.unlinkRepositoriesFromGithubInstallation(id);
+  }
+  async unlinkRepositoriesFromGithubInstallation(githubInstallationRowId: string) {
+    let n = 0;
+    for (const repo of this.repositories.values()) {
+      if (repo.githubInstallationId === githubInstallationRowId) {
+        repo.githubInstallationId = null; n += 1;
+      }
+    }
+    return n;
+  }
+  async listRepositoriesByGithubInstallation(githubInstallationRowId: string) {
+    return [...this.repositories.values()]
+      .filter((x) => x.githubInstallationId === githubInstallationRowId)
+      .map((r) => ({ ...r }));
+  }
+  async chunkEmbeddingBackend(): Promise<ChunkEmbeddingBackend> { return 'in-memory'; }
+  async upsertChunkEmbedding(r: ChunkEmbeddingRecord) {
+    const existing = [...this.chunkEmbeddings.values()]
+      .find((x) => x.chunkId === r.chunkId && x.embeddingModel === r.embeddingModel);
+    if (existing) {
+      Object.assign(existing, structuredClone(r), { id: existing.id, createdAt: existing.createdAt });
+    } else {
+      this.chunkEmbeddings.set(r.id, structuredClone(r));
+    }
+    return true;
+  }
+  async searchChunkEmbeddingsAnn(q: {
+    workspaceId: string; embeddingModel: string; vector: number[]; limit: number;
+  }): Promise<ChunkAnnHit[] | null> {
+    // In-memory cosine mirror of the pgvector ANN query: same tenant +
+    // model predicates. Backend is reported as 'in-memory' so callers
+    // label it honestly (this is NOT pgvector).
+    const norm = (v: number[]) => Math.sqrt(v.reduce((a, x) => a + x * x, 0));
+    const qn = norm(q.vector);
+    if (!qn) return [];
+    const hits: ChunkAnnHit[] = [];
+    for (const e of this.chunkEmbeddings.values()) {
+      if (e.workspaceId !== q.workspaceId || e.embeddingModel !== q.embeddingModel) continue;
+      if (e.embedding.length !== q.vector.length) continue;
+      const chunk = this.aiChunks.get(e.chunkId);
+      if (!chunk || chunk.workspaceId !== q.workspaceId) continue;
+      const en = norm(e.embedding);
+      if (!en) continue;
+      const dot = e.embedding.reduce((a, x, i) => a + x * q.vector[i], 0);
+      hits.push({
+        chunkId: chunk.id, documentId: chunk.documentId,
+        documentTitle: chunk.documentTitle, chunkIndex: chunk.chunkIndex,
+        content: chunk.content, cosine: dot / (en * qn),
+      });
+    }
+    return hits.sort((a, b) => b.cosine - a.cosine).slice(0, q.limit);
+  }
+
   private purgeWorkspace(wsId: string) {
     const drop = <T extends { workspaceId: string | null }>(map: Map<string, T>) => {
       for (const [k, v] of [...map.entries()]) if (v.workspaceId === wsId) map.delete(k);
@@ -901,7 +1243,8 @@ export class InMemoryStore implements Store {
     drop(this.aiProviders); drop(this.codeReviews); drop(this.projectDrafts);
     drop(this.aiDocuments); drop(this.aiChunks); drop(this.aiConversations);
     drop(this.securityScans); drop(this.securityFindings); drop(this.monitors); drop(this.incidents);
-    drop(this.invitations);
+    drop(this.invitations); drop(this.storedFiles); drop(this.supportTickets);
+    drop(this.githubInstallations); drop(this.chunkEmbeddings);
     for (const map of [this.branches, this.commits, this.pullRequests, this.repoIssues, this.releases, this.checkRuns] as Array<Map<string, { repositoryId: string }>>) {
       for (const [k, v] of [...map.entries()]) if (repoIds.has(v.repositoryId)) map.delete(k);
     }

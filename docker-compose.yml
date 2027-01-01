@@ -1,23 +1,48 @@
 # DevPilot AI — LOCAL DEVELOPMENT infrastructure only.
 # All passwords below are dev placeholders, clearly marked, and must never
-# be used in staging/production. The Phase 1/2 API runs on an in-memory
-# repository and does not require this stack; it exists for Phase 3
-# (Postgres/Prisma) and planned Redis/MinIO features.
+# be used in staging/production. Ports bind to 127.0.0.1 only (Phase 10):
+# the dev stack is never reachable from the LAN.
+# MinIO is opt-in:  docker compose --profile storage up -d
+# Image pins (Phase 10, verified on Docker Hub 2027-01-01):
+# pgvector 0.8.0-pg16, redis 7.4.11-alpine. MinIO stays on :latest
+# deliberately — no specific RELEASE tag could be verified from this
+# environment; Dependabot (docker-compose ecosystem) will propose
+# pinned updates. See docs/phase10-infra.md.
 name: devpilot-ai
 
 services:
   postgres:
     # pgvector-enabled Postgres for DocumentChunk embeddings (Phase 4).
-    image: pgvector/pgvector:pg16
+    image: pgvector/pgvector:0.8.0-pg16
     environment:
       POSTGRES_DB: devpilot
       POSTGRES_USER: devpilot
       # DEV PLACEHOLDER ONLY — not a real secret.
       POSTGRES_PASSWORD: devpilot_dev_password
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    # Entrypoint starts as root, chowns PGDATA, drops to postgres.
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /var/run/postgresql
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 1G
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks: [devnet]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U devpilot -d devpilot"]
       interval: 5s
@@ -27,12 +52,30 @@ services:
     restart: unless-stopped
 
   redis:
-    image: redis:7-alpine
+    image: redis:7.4.11-alpine
     command: ["redis-server", "--appendonly", "yes"]
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - redis_data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks: [devnet]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -42,6 +85,9 @@ services:
     restart: unless-stopped
 
   minio:
+    # Optional object storage (Phase 10 profile). Not started by a
+    # plain `docker compose up`.
+    profiles: ["storage"]
     image: minio/minio:latest
     command: server /data --console-address ":9001"
     environment:
@@ -49,10 +95,27 @@ services:
       MINIO_ROOT_USER: devpilot_minio_dev_user
       MINIO_ROOT_PASSWORD: devpilot_minio_dev_password
     ports:
-      - "9000:9000"
-      - "9001:9001"
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
     volumes:
       - minio_data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks: [devnet]
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
       interval: 10s
@@ -60,6 +123,10 @@ services:
       retries: 5
       start_period: 10s
     restart: unless-stopped
+
+networks:
+  devnet:
+    driver: bridge
 
 volumes:
   postgres_data:

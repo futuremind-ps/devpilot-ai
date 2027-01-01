@@ -1,11 +1,13 @@
-# pgvector migration — DRAFT (not applied)
+# pgvector migration — DRAFT (superseded by Phase 10)
 
-Phase 9 design draft. **Nothing here has been applied** to
-`schema.prisma`, to `prisma/migrations/`, or to any database. The current
-production model keeps `DocumentChunk.embedding` as `Json` (see the header
-comment in `../schema.prisma`); similarity search must not run on that Json
-column. Until this draft is promoted, retrieval uses the in-memory hybrid
-search in `apps/api/src/rag/search.ts` (BM25 + cosine, tenant-filtered).
+Phase 9 design draft, kept for history. **Promoted in Phase 10** as
+`../migrations/20270101022000_phase10_pgvector` with a different shape
+than sketched here: a separate `ChunkEmbedding` table with
+dimension-typed vector columns (256/768/1024/1536) instead of one
+`embeddingVector vector(1536)` column, so BYOK models of different
+dimensions never mix vector spaces. See `docs/phase10-schema.md` for the
+as-built design, backfill, and verification. Do not apply the SQL in
+this folder.
 
 ## Files
 

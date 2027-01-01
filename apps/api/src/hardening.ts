@@ -169,6 +169,8 @@ const LARGE_BODY_PATHS: RegExp[] = [
   /^\/api\/v1\/workspaces\/[^/]+\/security\/scans\/(dependencies|code|import)$/,
   /^\/api\/v1\/workspaces\/[^/]+\/ai\/(documents|code-reviews)$/,
   /^\/api\/v1\/webhooks\/(github|gitlab|stripe)$/,
+  /^\/api\/v1\/workspaces\/[^/]+\/files$/,
+  /^\/api\/v1\/github\/webhook$/,
 ];
 
 export function isLargeBodyPath(path: string): boolean {

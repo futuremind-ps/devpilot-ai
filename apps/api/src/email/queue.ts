@@ -13,9 +13,11 @@ import { randomUUID } from 'node:crypto';
 import {
   EmailNotConfiguredError,
   EmailProviderError,
+  validateEmailMessage,
   type EmailMessage,
   type EmailProvider,
 } from './types';
+import type { Job, Queue } from '../queues';
 
 export type DeliveryStatus = 'queued' | 'sending' | 'sent' | 'failed' | 'dead';
 
@@ -223,4 +225,64 @@ export class EmailDeliveryQueue {
   get pendingCount(): number {
     return this.pending.length;
   }
+}
+
+/* ------------------------------------------------------------------ */
+/* Phase 10 (W8): distributed-queue wiring (Redis via Queue abstraction) */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Thrown when a queued send is attempted in production without REDIS_URL:
+ * the in-memory queue is dev/test only, so production callers get an
+ * explicit failure (map to 503 queue_not_configured) instead of mail that
+ * silently lives and dies inside one API process.
+ */
+export class QueueNotConfiguredError extends Error {
+  readonly code = 'queue_not_configured';
+  constructor(detail = 'REDIS_URL is required in production for queued email/push delivery') {
+    super(detail);
+    this.name = 'QueueNotConfiguredError';
+  }
+}
+
+export function assertQueueUsableInProduction(
+  queue: Queue,
+  env: Record<string, string | undefined> = process.env,
+): void {
+  if (env.NODE_ENV === 'production' && queue.backend.startsWith('in-memory')) {
+    throw new QueueNotConfiguredError();
+  }
+}
+
+/** Enqueue one email for the worker process (job type 'email'). */
+export async function enqueueEmailJob(
+  queue: Queue,
+  message: EmailMessage,
+  env: Record<string, string | undefined> = process.env,
+): Promise<{ jobId: string; deduped: boolean; backend: string; status: 'queued' }> {
+  validateEmailMessage(message);
+  assertQueueUsableInProduction(queue, env);
+  const result = await queue.enqueue(
+    'email',
+    { message: message as unknown as Record<string, unknown> },
+    { idempotencyKey: message.idempotencyKey ? `email:${message.idempotencyKey}` : undefined },
+  );
+  return { jobId: result.id, deduped: result.deduped, backend: queue.backend, status: 'queued' };
+}
+
+/**
+ * Worker handler for 'email' jobs. Throws on invalid payloads and on an
+ * unconfigured provider so the queue retries/dead-letters visibly instead
+ * of completing a job that sent nothing.
+ */
+export function createEmailJobHandler(provider: EmailProvider): (job: Job) => Promise<void> {
+  return async (job) => {
+    const message = (job.payload as { message?: EmailMessage }).message;
+    if (!message || typeof message !== 'object') {
+      throw new Error('email job payload is missing { message }');
+    }
+    validateEmailMessage(message);
+    if (!provider.configured) throw new EmailNotConfiguredError();
+    await provider.send(message);
+  };
 }

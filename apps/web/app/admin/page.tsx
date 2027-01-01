@@ -12,6 +12,11 @@
  *   GET    /admin/maintenance
  *   PUT    /admin/maintenance               { enabled, message? }
  *   GET    /admin/audit?limit
+ * Phase 10 additions (built next wave; 404 renders an explicit
+ * not-available state in their tab, never fake data):
+ *   GET    /admin/tickets                  -> { tickets: TicketRow[] }
+ *   PATCH  /admin/tickets/:id              { status }
+ *   GET    /admin/system                   -> { system: {...} } health/queues/backup
  *
  * Access model is enforced server-side: the API returns 404 for any
  * authenticated user whose email is not on PLATFORM_ADMIN_EMAILS (the admin
@@ -65,7 +70,107 @@ interface AuditRow {
   entityType: string; entityId: string | null; createdAt: string;
 }
 
+interface TicketRow {
+  id: string; subject: string; status: string; priority: string | null;
+  requester: string | null; workspaceId: string | null;
+  createdAt: string | null; updatedAt: string | null;
+}
+
+interface QueueRow {
+  name: string; waiting: number | null; active: number | null;
+  failed: number | null; completed: number | null;
+}
+
+interface SystemInfo {
+  health: string | null;
+  store: string | null;
+  version: string | null;
+  uptimeSeconds: number | null;
+  queues: QueueRow[] | null; // null = not reported by the server
+  backup: { status: string | null; lastBackupAt: string | null; nextBackupAt: string | null } | null;
+  timestamp: string | null;
+}
+
 type Phase = 'loading' | 'ready' | 'not-admin' | 'unauthenticated' | 'error';
+type AdminTab = 'overview' | 'tickets' | 'system';
+type TabLoad = 'idle' | 'loading' | 'ready' | 'unavailable' | 'error';
+
+const TICKET_STATUSES = ['open', 'in_progress', 'resolved', 'closed'] as const;
+
+const strOrNull = (v: unknown): string | null => (typeof v === 'string' && v ? v : null);
+const numOrNull = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+
+function parseTickets(payload: unknown): TicketRow[] {
+  const root = (payload ?? {}) as Record<string, unknown>;
+  const list = (Array.isArray(payload) ? payload : root.tickets ?? []) as unknown[];
+  if (!Array.isArray(list)) return [];
+  return list.flatMap((entry) => {
+    const t = (entry ?? {}) as Record<string, unknown>;
+    const id = strOrNull(t.id);
+    if (!id) return [];
+    return [{
+      id,
+      subject: strOrNull(t.subject) ?? strOrNull(t.title) ?? id,
+      status: strOrNull(t.status) ?? 'open',
+      priority: strOrNull(t.priority),
+      requester: strOrNull(t.requesterEmail) ?? strOrNull(t.email) ?? strOrNull(t.requesterId),
+      workspaceId: strOrNull(t.workspaceId),
+      createdAt: strOrNull(t.createdAt),
+      updatedAt: strOrNull(t.updatedAt),
+    }];
+  });
+}
+
+function parseSystem(payload: unknown): SystemInfo {
+  const root = (payload ?? {}) as Record<string, unknown>;
+  const sys = ((root.system ?? root) ?? {}) as Record<string, unknown>;
+  const healthRaw = sys.health;
+  const health = typeof healthRaw === 'string'
+    ? healthRaw
+    : strOrNull((healthRaw as Record<string, unknown> | null)?.status) ?? strOrNull(sys.status);
+  let queues: QueueRow[] | null = null;
+  const queuesRaw = sys.queues;
+  if (Array.isArray(queuesRaw)) {
+    queues = queuesRaw.map((entry, i) => {
+      const q = (entry ?? {}) as Record<string, unknown>;
+      return {
+        name: strOrNull(q.name) ?? `queue-${i + 1}`,
+        waiting: numOrNull(q.waiting) ?? numOrNull(q.waitingCount),
+        active: numOrNull(q.active) ?? numOrNull(q.activeCount),
+        failed: numOrNull(q.failed) ?? numOrNull(q.failedCount),
+        completed: numOrNull(q.completed) ?? numOrNull(q.completedCount),
+      };
+    });
+  } else if (queuesRaw && typeof queuesRaw === 'object') {
+    queues = Object.entries(queuesRaw as Record<string, unknown>).map(([name, value]) => {
+      const q = (value ?? {}) as Record<string, unknown>;
+      return {
+        name,
+        waiting: numOrNull(q.waiting), active: numOrNull(q.active),
+        failed: numOrNull(q.failed), completed: numOrNull(q.completed),
+      };
+    });
+  }
+  const backupRaw = sys.backup;
+  const backup = backupRaw && typeof backupRaw === 'object'
+    ? {
+        status: strOrNull((backupRaw as Record<string, unknown>).status),
+        lastBackupAt: strOrNull((backupRaw as Record<string, unknown>).lastBackupAt)
+          ?? strOrNull((backupRaw as Record<string, unknown>).lastAt),
+        nextBackupAt: strOrNull((backupRaw as Record<string, unknown>).nextBackupAt)
+          ?? strOrNull((backupRaw as Record<string, unknown>).nextAt),
+      }
+    : null;
+  return {
+    health,
+    store: strOrNull(sys.store),
+    version: strOrNull(sys.version),
+    uptimeSeconds: numOrNull(sys.uptimeSeconds),
+    queues,
+    backup,
+    timestamp: strOrNull(sys.timestamp),
+  };
+}
 
 const PAGE_SIZE = 25;
 const FLAG_KEY_RE = /^[a-z][a-z0-9_.-]{1,79}$/;
@@ -149,6 +254,44 @@ const STR = {
     saving: 'جارٍ الحفظ…',
     actionFailed: 'فشل الإجراء',
     saved: 'تم الحفظ.',
+    skip: 'تخطَّ إلى المحتوى',
+    tabOverview: 'نظرة عامة',
+    tabTickets: 'تذاكر الدعم',
+    tabSystem: 'صحة النظام',
+    ticketsTitle: 'تذاكر الدعم',
+    ticketsHint: 'تذاكر دعم المنصة. تغيير الحالة يُحفظ على الخادم فوراً.',
+    ticketsLoading: 'جارٍ تحميل التذاكر…',
+    ticketsEmpty: 'لا تذاكر دعم بعد.',
+    ticketsUnavailable: 'تذاكر الدعم غير متاحة على هذا الخادم بعد (404/501) — لم تُبنَ نقطة النهاية بعد، ولا تُعرض بيانات وهمية.',
+    ticketsError: 'تعذّر تحميل التذاكر',
+    colSubject: 'الموضوع',
+    colStatus: 'الحالة',
+    colPriority: 'الأولوية',
+    colRequester: 'مقدّم الطلب',
+    colWorkspace: 'مساحة العمل',
+    ticketStatus: { open: 'مفتوحة', in_progress: 'قيد المعالجة', resolved: 'حُلّت', closed: 'مغلقة' },
+    ticketUpdateFailed: 'تعذّر تحديث حالة التذكرة',
+    systemTitle: 'صحة النظام',
+    systemHint: 'صحة الخدمة وطوابير المهام وحالة النسخ الاحتياطي كما يبلّغها الخادم.',
+    systemLoading: 'جارٍ تحميل حالة النظام…',
+    systemUnavailable: 'حالة النظام غير متاحة على هذا الخادم بعد (404/501) — لم تُبنَ نقطة النهاية بعد، ولا تُعرض بيانات وهمية.',
+    systemError: 'تعذّر تحميل حالة النظام',
+    systemHealth: 'الصحة',
+    systemVersion: 'الإصدار',
+    queues: 'طوابير المهام',
+    queuesEmpty: 'لا طوابير مبلّغة من الخادم.',
+    queuesNotReported: 'الخادم لم يبلّغ عن طوابير (غير مهيأة أو غير مفعّلة).',
+    colQueue: 'الطابور',
+    colWaiting: 'بالانتظار',
+    colActive: 'نشطة',
+    colFailed: 'فاشلة',
+    colCompleted: 'مكتملة',
+    backup: 'النسخ الاحتياطي',
+    backupStatus: 'الحالة',
+    backupLast: 'آخر نسخة',
+    backupNext: 'النسخة التالية',
+    backupNotReported: 'الخادم لم يبلّغ عن حالة نسخ احتياطي (غير مهيأ أو غير مفعّل).',
+    notReported: 'غير مبلّغ',
   },
   en: {
     title: 'Platform Admin',
@@ -225,6 +368,44 @@ const STR = {
     saving: 'Saving…',
     actionFailed: 'Action failed',
     saved: 'Saved.',
+    skip: 'Skip to content',
+    tabOverview: 'Overview',
+    tabTickets: 'Support tickets',
+    tabSystem: 'System health',
+    ticketsTitle: 'Support tickets',
+    ticketsHint: 'Platform support tickets. Status changes are saved on the server immediately.',
+    ticketsLoading: 'Loading tickets…',
+    ticketsEmpty: 'No support tickets yet.',
+    ticketsUnavailable: 'Support tickets are not available on this server yet (404/501) — the endpoint is not built yet, and no placeholder data is shown.',
+    ticketsError: 'Could not load tickets',
+    colSubject: 'Subject',
+    colStatus: 'Status',
+    colPriority: 'Priority',
+    colRequester: 'Requester',
+    colWorkspace: 'Workspace',
+    ticketStatus: { open: 'Open', in_progress: 'In progress', resolved: 'Resolved', closed: 'Closed' },
+    ticketUpdateFailed: 'Could not update the ticket status',
+    systemTitle: 'System health',
+    systemHint: 'Service health, job queues, and backup status as reported by the server.',
+    systemLoading: 'Loading system status…',
+    systemUnavailable: 'System status is not available on this server yet (404/501) — the endpoint is not built yet, and no placeholder data is shown.',
+    systemError: 'Could not load system status',
+    systemHealth: 'Health',
+    systemVersion: 'Version',
+    queues: 'Job queues',
+    queuesEmpty: 'No queues reported by the server.',
+    queuesNotReported: 'The server did not report queues (not configured or not enabled).',
+    colQueue: 'Queue',
+    colWaiting: 'Waiting',
+    colActive: 'Active',
+    colFailed: 'Failed',
+    colCompleted: 'Completed',
+    backup: 'Backup',
+    backupStatus: 'Status',
+    backupLast: 'Last backup',
+    backupNext: 'Next backup',
+    backupNotReported: 'The server did not report backup status (not configured or not enabled).',
+    notReported: 'Not reported',
   },
 } as const;
 
@@ -258,6 +439,15 @@ export default function AdminPage() {
   const [maintenance, setMaintenance] = useState<{ enabled: boolean; message: string } | null>(null);
   const [maintenanceMsg, setMaintenanceMsg] = useState('');
   const [audit, setAudit] = useState<AuditRow[]>([]);
+  // Phase 10 tabs: tickets + system health load lazily on first open.
+  const [adminTab, setAdminTab] = useState<AdminTab>('overview');
+  const [tickets, setTickets] = useState<TicketRow[]>([]);
+  const [ticketsState, setTicketsState] = useState<TabLoad>('idle');
+  const [ticketsError, setTicketsError] = useState('');
+  const [ticketBusyId, setTicketBusyId] = useState('');
+  const [system, setSystem] = useState<SystemInfo | null>(null);
+  const [systemState, setSystemState] = useState<TabLoad>('idle');
+  const [systemError, setSystemError] = useState('');
 
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
@@ -304,6 +494,66 @@ export default function AdminPage() {
   }, []);
 
   useEffect(() => { void load(0); }, [load]);
+
+  const loadTickets = useCallback(async () => {
+    setTicketsState('loading');
+    setTicketsError('');
+    try {
+      setTickets(parseTickets(await api<unknown>('/admin/tickets')));
+      setTicketsState('ready');
+    } catch (err) {
+      // Summary probe already proved admin access, so 404/501 here means
+      // the tickets endpoint is not built yet — say so honestly.
+      if (err instanceof ApiError && (err.status === 404 || err.status === 501)) {
+        setTicketsState('unavailable');
+      } else if (err instanceof ApiError && err.status === 401) setPhase('unauthenticated');
+      else {
+        setTicketsError(err instanceof Error ? err.message : String(err));
+        setTicketsState('error');
+      }
+    }
+  }, []);
+
+  const loadSystem = useCallback(async () => {
+    setSystemState('loading');
+    setSystemError('');
+    try {
+      setSystem(parseSystem(await api<unknown>('/admin/system')));
+      setSystemState('ready');
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 404 || err.status === 501)) {
+        setSystemState('unavailable');
+      } else if (err instanceof ApiError && err.status === 401) setPhase('unauthenticated');
+      else {
+        setSystemError(err instanceof Error ? err.message : String(err));
+        setSystemState('error');
+      }
+    }
+  }, []);
+
+  const openTab = useCallback((next: AdminTab) => {
+    setAdminTab(next);
+    if (next === 'tickets') void loadTickets();
+    if (next === 'system') void loadSystem();
+  }, [loadTickets, loadSystem]);
+
+  const updateTicketStatus = useCallback(async (ticket: TicketRow, status: string) => {
+    setTicketBusyId(ticket.id);
+    setNotice('');
+    setActionError('');
+    try {
+      await api(`/admin/tickets/${encodeURIComponent(ticket.id)}`, {
+        method: 'PATCH', body: { status },
+      });
+      await loadTickets();
+      setNotice(STR[locale].saved);
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      setActionError(`${STR[locale].ticketUpdateFailed}: ${detail}`);
+    } finally {
+      setTicketBusyId('');
+    }
+  }, [loadTickets, locale]);
 
   /** Run a mutation, then reload everything from the API (no optimistic data). */
   const mutate = useCallback(async (fn: () => Promise<unknown>) => {
@@ -373,6 +623,7 @@ export default function AdminPage() {
 
   const header = (
     <header>
+      <a className="skip-link" href="#main">{s.skip}</a>
       <nav className="nav" aria-label={s.title}>
         <Link className="logo" href="/">DevPilot <span>AI</span></Link>
         <span className="row">
@@ -392,7 +643,7 @@ export default function AdminPage() {
     return (
       <div className="wrap wrap-wide">
         {header}
-        <main id="main">
+        <main id="main" tabIndex={-1}>
           <h1>{s.title}</h1>
           {phase === 'loading' && (
             <p className="muted" role="status" aria-busy="true">{s.loading}</p>
@@ -431,7 +682,7 @@ export default function AdminPage() {
   return (
     <div className="wrap wrap-wide">
       {header}
-      <main id="main">
+      <main id="main" tabIndex={-1}>
         <div className="row" style={{ justifyContent: 'space-between' }}>
           <div>
             <h1>{s.title}</h1>
@@ -451,6 +702,204 @@ export default function AdminPage() {
         )}
         {busy && <p className="muted" role="status" aria-busy="true">{s.saving}</p>}
 
+        <div
+          className="tabs" role="tablist" aria-label={s.title}
+          onKeyDown={(e) => {
+            const order: AdminTab[] = ['overview', 'tickets', 'system'];
+            const idx = order.indexOf(adminTab);
+            let next: AdminTab | null = null;
+            if (e.key === 'ArrowRight') next = order[(idx + 1) % order.length];
+            else if (e.key === 'ArrowLeft') next = order[(idx + order.length - 1) % order.length];
+            else if (e.key === 'Home') next = order[0];
+            else if (e.key === 'End') next = order[order.length - 1];
+            if (next) {
+              e.preventDefault();
+              openTab(next);
+              document.getElementById(`admin-tab-${next}`)?.focus();
+            }
+          }}
+        >
+          {(['overview', 'tickets', 'system'] as AdminTab[]).map((key) => (
+            <button
+              key={key} id={`admin-tab-${key}`} className="btn secondary" type="button"
+              role="tab" aria-selected={adminTab === key}
+              aria-controls={`admin-panel-${key}`}
+              tabIndex={adminTab === key ? 0 : -1}
+              onClick={() => openTab(key)}
+            >
+              {key === 'overview' ? s.tabOverview : key === 'tickets' ? s.tabTickets : s.tabSystem}
+            </button>
+          ))}
+        </div>
+
+        {adminTab === 'tickets' && (
+          <section
+            className="panel" role="tabpanel" id="admin-panel-tickets"
+            aria-labelledby="admin-tab-tickets"
+          >
+            <h2>{s.ticketsTitle}</h2>
+            <p className="muted">{s.ticketsHint}</p>
+            {ticketsState === 'loading' && (
+              <p className="muted" role="status" aria-busy="true">{s.ticketsLoading}</p>
+            )}
+            {ticketsState === 'unavailable' && (
+              <p className="notice" role="alert">{s.ticketsUnavailable}</p>
+            )}
+            {ticketsState === 'error' && (
+              <p className="error" role="alert">
+                {s.ticketsError}: {ticketsError}{' '}
+                <button className="btn secondary small" type="button" onClick={() => void loadTickets()}>
+                  {s.retry}
+                </button>
+              </p>
+            )}
+            {ticketsState === 'ready' && tickets.length === 0 && (
+              <p className="muted">{s.ticketsEmpty}</p>
+            )}
+            {ticketsState === 'ready' && tickets.length > 0 && (
+              <div style={{ overflowX: 'auto' }}>
+                <table className="list">
+                  <thead>
+                    <tr>
+                      <th>{s.colSubject}</th><th>{s.colStatus}</th><th>{s.colPriority}</th>
+                      <th>{s.colRequester}</th><th>{s.colWorkspace}</th><th>{s.colCreated}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {tickets.map((ticket) => (
+                      <tr key={ticket.id}>
+                        <td>{ticket.subject}</td>
+                        <td>
+                          <label className="sr-only" htmlFor={`ticket-status-${ticket.id}`}>
+                            {s.colStatus} — {ticket.subject}
+                          </label>
+                          <select
+                            id={`ticket-status-${ticket.id}`} value={ticket.status}
+                            disabled={ticketBusyId === ticket.id}
+                            onChange={(e) => void updateTicketStatus(ticket, e.target.value)}
+                          >
+                            {!(TICKET_STATUSES as readonly string[]).includes(ticket.status) && (
+                              <option value={ticket.status}>{ticket.status}</option>
+                            )}
+                            {TICKET_STATUSES.map((status) => (
+                              <option key={status} value={status}>{s.ticketStatus[status]}</option>
+                            ))}
+                          </select>
+                        </td>
+                        <td>{ticket.priority ? <span className="badge">{ticket.priority}</span> : '—'}</td>
+                        <td dir="ltr">{ticket.requester ?? '—'}</td>
+                        <td dir="ltr">{ticket.workspaceId ?? '—'}</td>
+                        <td className="muted">{ticket.createdAt ? fmtDate(ticket.createdAt, locale) : '—'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        )}
+
+        {adminTab === 'system' && (
+          <section
+            className="panel" role="tabpanel" id="admin-panel-system"
+            aria-labelledby="admin-tab-system"
+          >
+            <h2>{s.systemTitle}</h2>
+            <p className="muted">{s.systemHint}</p>
+            {systemState === 'loading' && (
+              <p className="muted" role="status" aria-busy="true">{s.systemLoading}</p>
+            )}
+            {systemState === 'unavailable' && (
+              <p className="notice" role="alert">{s.systemUnavailable}</p>
+            )}
+            {systemState === 'error' && (
+              <p className="error" role="alert">
+                {s.systemError}: {systemError}{' '}
+                <button className="btn secondary small" type="button" onClick={() => void loadSystem()}>
+                  {s.retry}
+                </button>
+              </p>
+            )}
+            {systemState === 'ready' && system && (
+              <>
+                <div className="stat-grid">
+                  <div className="stat-card">
+                    <div className="value">{system.health ?? s.notReported}</div>
+                    <div className="label">{s.systemHealth}</div>
+                  </div>
+                  <div className="stat-card">
+                    <div className="value">{system.store ?? s.notReported}</div>
+                    <div className="label">{s.store}</div>
+                  </div>
+                  <div className="stat-card">
+                    <div className="value">{system.version ?? s.notReported}</div>
+                    <div className="label">{s.systemVersion}</div>
+                  </div>
+                  <div className="stat-card">
+                    <div className="value">
+                      {system.uptimeSeconds !== null ? fmtUptime(system.uptimeSeconds, s) : s.notReported}
+                    </div>
+                    <div className="label">{s.uptime}</div>
+                  </div>
+                </div>
+                {system.timestamp && (
+                  <p className="muted">{s.updatedAt}: {fmtDate(system.timestamp, locale)}</p>
+                )}
+                <h3>{s.queues}</h3>
+                {system.queues === null && <p className="muted">{s.queuesNotReported}</p>}
+                {system.queues !== null && system.queues.length === 0 && (
+                  <p className="muted">{s.queuesEmpty}</p>
+                )}
+                {system.queues !== null && system.queues.length > 0 && (
+                  <div style={{ overflowX: 'auto' }}>
+                    <table className="list">
+                      <thead>
+                        <tr>
+                          <th>{s.colQueue}</th><th>{s.colWaiting}</th><th>{s.colActive}</th>
+                          <th>{s.colFailed}</th><th>{s.colCompleted}</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {system.queues.map((q) => (
+                          <tr key={q.name}>
+                            <td dir="ltr"><code>{q.name}</code></td>
+                            <td>{q.waiting ?? '—'}</td>
+                            <td>{q.active ?? '—'}</td>
+                            <td>{q.failed ?? '—'}</td>
+                            <td>{q.completed ?? '—'}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+                <h3>{s.backup}</h3>
+                {system.backup === null ? (
+                  <p className="muted">{s.backupNotReported}</p>
+                ) : (
+                  <ul className="clean">
+                    <li><span>{s.backupStatus}</span><span className="badge">{system.backup.status ?? s.notReported}</span></li>
+                    <li>
+                      <span>{s.backupLast}</span>
+                      <span className="muted">
+                        {system.backup.lastBackupAt ? fmtDate(system.backup.lastBackupAt, locale) : s.notReported}
+                      </span>
+                    </li>
+                    <li>
+                      <span>{s.backupNext}</span>
+                      <span className="muted">
+                        {system.backup.nextBackupAt ? fmtDate(system.backup.nextBackupAt, locale) : s.notReported}
+                      </span>
+                    </li>
+                  </ul>
+                )}
+              </>
+            )}
+          </section>
+        )}
+
+        {adminTab === 'overview' && (
+        <div role="tabpanel" id="admin-panel-overview" aria-labelledby="admin-tab-overview">
         {/* ------------------------------------------------ summary */}
         {summary && (
           <section aria-label={s.summary}>
@@ -670,6 +1119,8 @@ export default function AdminPage() {
             </div>
           )}
         </section>
+        </div>
+        )}
       </main>
     </div>
   );
