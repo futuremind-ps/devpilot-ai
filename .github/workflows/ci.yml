@@ -1,4 +1,13 @@
-# DevPilot AI — continuous integration (Phase 9 hardened).
+# DevPilot AI — continuous integration (Phase 10 hardened).
+# Phase 10 (W4): runner pinned to ubuntu-24.04; scanner/service
+# images pinned to specific tags verified on Docker Hub 2027-01-01
+# (gitleaks v8.30.1, actionlint 1.7.7, semgrep 1.144.0, hadolint
+# v2.14.0-alpine, trivy 0.77.0, pgvector 0.8.0-pg16, redis
+# 7.4.11-alpine). Actions stay on major tags (@v4) and Node base
+# images on the 22 line deliberately: digest/major pinning is
+# proposed by Dependabot (github-actions/docker) and reviewed,
+# while floating within a major keeps security patches flowing.
+# See docs/phase10-infra.md.
 #
 # Jobs: secret scan (grep gate + gitleaks report), lint/syntax,
 # build+test (Node 22+24), mobile, integration against real
@@ -46,7 +55,7 @@ jobs:
   # ------------------------------------------------------------------
   secret-scan:
     name: Secret scan (grep patterns)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -81,7 +90,7 @@ jobs:
       - name: Gitleaks (history scan, report-only until triaged)
         continue-on-error: true
         run: |
-          docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:latest \
+          docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:v8.30.1 \
             detect --source /repo --redact --no-banner \
             --report-format json --report-path /repo/gitleaks-report.json
       - name: Upload gitleaks report
@@ -101,13 +110,36 @@ jobs:
   # ------------------------------------------------------------------
   lint:
     name: Lint & syntax
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+
+      # Phase 10: ESLint/Prettier configs exist at the root
+      # (eslint.config.mjs, .prettierrc.json) but the packages are
+      # NOT in package-lock.json yet. This step is a real gate the
+      # moment they are installed (coordinator adds the devDeps in
+      # docs/phase10-infra.md); until then it says so explicitly
+      # instead of pretending to lint. It never installs ad-hoc
+      # unpinned packages.
+      - name: ESLint/Prettier gate (active once packages are in the lockfile)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if grep -q '"node_modules/eslint"' package-lock.json; then
+            npm ci
+            npx eslint . --max-warnings=0
+            if grep -q '"node_modules/prettier"' package-lock.json; then
+              npx prettier --check .
+            else
+              echo "::notice::prettier not in lockfile yet; format check skipped explicitly."
+            fi
+          else
+            echo "::notice::eslint.config.mjs present but eslint is not in package-lock.json; lint gate NOT active. Add the devDependencies listed in docs/phase10-infra.md to activate. Syntax checks below remain the gate."
+          fi
 
       - name: Lint script if present (root or workspaces)
         shell: bash
@@ -140,7 +172,7 @@ jobs:
         shell: bash
         run: |
           ruby -ryaml -e 'ARGV.each { |f| YAML.load_file(f); puts "YAML OK #{f}" }' \
-            .github/workflows/*.yml docker-compose.yml docker-compose.prod.yml \
+            .github/workflows/*.yml .github/dependabot.yml docker-compose.yml docker-compose.prod.yml \
             scripts/load/artillery.yml
 
       - name: ShellCheck (report-only until verified clean)
@@ -155,7 +187,7 @@ jobs:
 
       - name: actionlint (report-only)
         continue-on-error: true
-        run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:latest -color
+        run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.7 -color
 
   # ------------------------------------------------------------------
   # API + web + shared: install, typecheck, test, build, audit.
@@ -163,7 +195,7 @@ jobs:
   # ------------------------------------------------------------------
   build-test:
     name: Build & test (Node ${{ matrix.node }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -227,11 +259,11 @@ jobs:
   # ------------------------------------------------------------------
   integration:
     name: Integration (Postgres + Redis services)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     services:
       postgres:
-        image: pgvector/pgvector:pg16
+        image: pgvector/pgvector:0.8.0-pg16
         env:
           POSTGRES_DB: devpilot_ci
           POSTGRES_USER: ci
@@ -242,7 +274,7 @@ jobs:
           --health-cmd "pg_isready -U ci -d devpilot_ci"
           --health-interval 5s --health-timeout 5s --health-retries 10
       redis:
-        image: redis:7-alpine
+        image: redis:7.4.11-alpine
         ports:
           - 6379:6379
         options: >-
@@ -302,7 +334,7 @@ jobs:
   # ------------------------------------------------------------------
   mobile:
     name: Mobile typecheck & test (Node 22)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     defaults:
       run:
@@ -333,14 +365,14 @@ jobs:
   # ------------------------------------------------------------------
   sast:
     name: SAST (Semgrep, report-only)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Semgrep scan
         continue-on-error: true
         run: |
-          docker run --rm -v "$PWD:/src" -w /src semgrep/semgrep:latest \
+          docker run --rm -v "$PWD:/src" -w /src semgrep/semgrep:1.144.0 \
             semgrep scan --config p/typescript --config p/javascript \
               --config p/secrets --metrics=off \
               --sarif --output semgrep.sarif \
@@ -363,7 +395,7 @@ jobs:
   # ------------------------------------------------------------------
   container:
     name: Container build & scan (Trivy)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -371,11 +403,36 @@ jobs:
       - name: Hadolint Dockerfiles (report-only)
         continue-on-error: true
         run: |
-          docker run --rm -i hadolint/hadolint:latest < apps/api/Dockerfile
-          docker run --rm -i hadolint/hadolint:latest < apps/web/Dockerfile
+          docker run --rm -i hadolint/hadolint:v2.14.0-alpine < apps/api/Dockerfile
+          docker run --rm -i hadolint/hadolint:v2.14.0-alpine < apps/web/Dockerfile
+
+      # Phase 10: compose semantics (interpolation, profiles,
+      # depends_on conditions) validated by the real compose parser
+      # with dummy values; nothing is started.
+      - name: Validate compose files (docker compose config)
+        env:
+          POSTGRES_DB: ci
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci_dummy_password
+          REDIS_PASSWORD: ci_dummy_password
+          JWT_SECRET: ci-dummy-jwt-secret-not-for-production-0123456789
+          AI_ENCRYPTION_KEY: "0000000000000000000000000000000000000000000000000000000000000000"
+          CORS_ORIGINS: http://localhost:3000
+          APP_BASE_URL: http://localhost:3000
+          NEXT_PUBLIC_API_URL: http://localhost:4000
+          MINIO_ROOT_USER: ci_dummy_user
+          MINIO_ROOT_PASSWORD: ci_dummy_password
+        run: |
+          docker compose -f docker-compose.yml --profile storage config -q
+          docker compose -f docker-compose.prod.yml \
+            --profile worker --profile storage --profile migrate \
+            --profile certbot config -q
+          echo "compose config OK (dev + prod, all profiles)"
 
       - name: Build API image
         run: docker build -f apps/api/Dockerfile -t devpilot-api:ci .
+      - name: Build migrator image (Phase 10 target)
+        run: docker build -f apps/api/Dockerfile --target migrator -t devpilot-migrate:ci .
       - name: Build web image
         run: |
           docker build -f apps/web/Dockerfile -t devpilot-web:ci \
@@ -384,19 +441,19 @@ jobs:
       - name: Trivy scan API image (CRITICAL fixable = gate)
         run: |
           docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
-            aquasec/trivy:latest image --severity CRITICAL \
+            aquasec/trivy:0.77.0 image --severity CRITICAL \
             --ignore-unfixed --exit-code 1 --no-progress devpilot-api:ci
       - name: Trivy scan web image (CRITICAL fixable = gate)
         run: |
           docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
-            aquasec/trivy:latest image --severity CRITICAL \
+            aquasec/trivy:0.77.0 image --severity CRITICAL \
             --ignore-unfixed --exit-code 1 --no-progress devpilot-web:ci
       - name: Trivy full report (HIGH+, report-only)
         continue-on-error: true
         run: |
           for img in devpilot-api:ci devpilot-web:ci; do
             docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
-              aquasec/trivy:latest image --severity HIGH,CRITICAL \
+              aquasec/trivy:0.77.0 image --severity HIGH,CRITICAL \
               --format json --no-progress "$img" > "trivy-${img%%:*}.json"
           done
       - name: Upload Trivy reports
@@ -405,5 +462,167 @@ jobs:
         with:
           name: trivy-reports
           path: trivy-*.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # ------------------------------------------------------------------
+  # Phase 10 integration: real pgvector + Redis behavior, plus the
+  # env-conditional Phase 10 tests (queues/storage/etc.) when they
+  # exist. The pgvector/Redis probes below are real round-trips
+  # against the service containers, not pings. The test-discovery
+  # step FAILS HONESTLY if no Phase 10 env-conditional test file
+  # exists yet: a green check here must never claim queue/storage
+  # integration was tested when it was not. Until those tests land
+  # this job is expected red and must NOT be a required check
+  # (see infrastructure/BRANCH_PROTECTION.md).
+  # ------------------------------------------------------------------
+  integration-phase10:
+    name: Integration Phase 10 (pgvector + Redis)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.0-pg16
+        env:
+          POSTGRES_DB: devpilot_ci10
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci_dummy_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ci -d devpilot_ci10"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+      redis:
+        image: redis:7.4.11-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      DATABASE_URL: postgresql://ci:ci_dummy_password@localhost:5432/devpilot_ci10?schema=public
+      REDIS_URL: redis://localhost:6379
+      JWT_SECRET: ci-dummy-jwt-secret-not-for-production-0123456789
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - name: Install (npm ci)
+        run: npm ci
+      - name: Build shared + generate Prisma client + migrate
+        run: |
+          npm run build -w @devpilot/shared
+          npx prisma generate --schema packages/database/prisma/schema.prisma
+          npx prisma migrate deploy --schema packages/database/prisma/schema.prisma
+      - name: pgvector extension + vector round-trip (real query)
+        shell: bash
+        run: |
+          node - <<'JS'
+          const { PrismaClient } = require('@prisma/client');
+          (async () => {
+            const prisma = new PrismaClient();
+            try {
+              await prisma.$executeRawUnsafe('CREATE EXTENSION IF NOT EXISTS vector');
+              const ext = await prisma.$queryRawUnsafe(
+                "SELECT extversion FROM pg_extension WHERE extname = 'vector'");
+              console.log('pgvector extversion:', ext);
+              if (!ext.length) throw new Error('vector extension missing');
+              await prisma.$executeRawUnsafe(
+                'CREATE TEMP TABLE phase10_vec (id int primary key, embedding vector(3))');
+              await prisma.$executeRawUnsafe(
+                "INSERT INTO phase10_vec VALUES (1, '[1,0,0]'), (2, '[0,1,0]')");
+              const rows = await prisma.$queryRawUnsafe(
+                "SELECT id FROM phase10_vec ORDER BY embedding <=> '[1,0,0]' LIMIT 1");
+              console.log('nearest neighbour:', rows);
+              if (Number(rows[0].id) !== 1) throw new Error('vector search wrong result');
+              console.log('pgvector round-trip OK');
+            } finally { await prisma.$disconnect(); }
+          })().catch((e) => { console.error(e); process.exit(1); });
+          JS
+      - name: Redis SET/GET/DEL round-trip (real commands, no client lib)
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import socket
+          def cmd(sock, *args):
+              data = f"*{len(args)}\r\n".encode()
+              for a in args:
+                  b = a.encode(); data += f"${len(b)}\r\n".encode() + b + b"\r\n"
+              sock.sendall(data); return sock.recv(4096)
+          s = socket.create_connection(("127.0.0.1", 6379), timeout=5)
+          assert b"PONG" in cmd(s, "PING")
+          assert b"+OK" in cmd(s, "SET", "phase10:probe", "ok", "EX", "60")
+          assert b"ok" in cmd(s, "GET", "phase10:probe")
+          assert b":1" in cmd(s, "DEL", "phase10:probe")
+          print("redis round-trip OK")
+          PY
+      - name: Phase 10 env-conditional tests (fail honestly if absent)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Discover tests that are explicitly Phase 10 or that read
+          # REDIS_URL (queue/storage integration). DATABASE_URL-only
+          # tests are already covered by the integration job above.
+          mapfile -t files < <( { ls apps/api/test/phase10*.test.mjs 2>/dev/null; \
+            grep -l "REDIS_URL" apps/api/test/*.test.mjs 2>/dev/null; } | sort -u )
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::No Phase 10 env-conditional tests found (apps/api/test/phase10*.test.mjs or tests reading REDIS_URL). pgvector/Redis probes above passed, but queue/storage integration is NOT tested yet; failing honestly instead of reporting fake success."
+            exit 1
+          fi
+          echo "Running: ${files[*]}"
+          npm run build -w @devpilot/api
+          node --test "${files[@]}"
+
+  # ------------------------------------------------------------------
+  # Accessibility / Lighthouse: MANUAL ONLY (workflow_dispatch).
+  # Not part of push/PR CI, adds no repo dependencies (npx fetches
+  # the tools on the runner), and is not a required check. First
+  # real run happens when someone dispatches it; results are
+  # report artifacts, thresholds are not gated until baselined.
+  # Procedure + caveats: docs/phase10-infra.md.
+  # ------------------------------------------------------------------
+  a11y-lighthouse:
+    name: A11y + Lighthouse (manual, report-only)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - name: Install + build web
+        env:
+          NEXT_PUBLIC_API_URL: http://localhost:4000
+        run: |
+          npm ci
+          npm run build -w @devpilot/shared
+          npm run build -w @devpilot/web
+      - name: Serve web + Lighthouse + axe (report-only)
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -uo pipefail
+          (cd apps/web && ../../node_modules/.bin/next start -p 3000 > /tmp/web.log 2>&1 &)
+          for i in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:3000/ >/dev/null && break
+            sleep 2
+          done
+          npx --yes lighthouse http://127.0.0.1:3000/ \
+            --chrome-flags="--no-sandbox --headless=new" \
+            --output=json --output-path=lighthouse-report.json || true
+          npx --yes @axe-core/cli http://127.0.0.1:3000/ \
+            --exit || true
+      - name: Upload Lighthouse report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lighthouse-report
+          path: lighthouse-report.json
           if-no-files-found: ignore
           retention-days: 14

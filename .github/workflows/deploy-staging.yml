@@ -46,7 +46,7 @@ concurrency:
 jobs:
   deploy-staging:
     name: Deploy to staging (dry-run)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     # Protected environment: required reviewers must approve in the
     # GitHub UI before this job starts (configure in Settings).
