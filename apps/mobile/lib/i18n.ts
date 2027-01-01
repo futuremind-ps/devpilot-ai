@@ -1,0 +1,73 @@
+// ar/en translations. Arabic is the default (FutureMind.ps); RTL follows lang.
+export type Lang = 'ar' | 'en';
+export const isRtl = (lang: Lang) => lang === 'ar';
+
+const ar = {
+  appName: 'DevPilot AI', tagline: 'ابنِ بذكاء. أطلق أسرع.',
+  login: 'تسجيل الدخول', register: 'إنشاء حساب', name: 'الاسم', email: 'البريد الإلكتروني',
+  password: 'كلمة المرور', noAccount: 'ليس لديك حساب؟ أنشئ واحداً', haveAccount: 'لديك حساب؟ سجّل الدخول',
+  dashboard: 'لوحة التحكم', projects: 'المشاريع', board: 'اللوحة', chat: 'المحادثات', more: 'المزيد',
+  tasks: 'المهام', openTasks: 'مهام مفتوحة', overdue: 'متأخرة', done: 'منجزة', members: 'الأعضاء',
+  activeProjects: 'مشاريع نشطة', progress: 'التقدم', recentActivity: 'النشاط الحديث',
+  todo: 'للتنفيذ', in_progress: 'قيد التنفيذ', in_review: 'قيد المراجعة', doneStatus: 'منجز',
+  newTask: 'مهمة جديدة', taskTitle: 'عنوان المهمة', create: 'إنشاء', cancel: 'إلغاء', save: 'حفظ',
+  priority: 'الأولوية', low: 'منخفضة', medium: 'متوسطة', high: 'عالية', critical: 'حرجة',
+  moveLeft: 'نقل للخلف', moveRight: 'نقل للأمام', noTasks: 'لا مهام هنا', noProjects: 'لا مشاريع بعد',
+  newProject: 'مشروع جديد', projectName: 'اسم المشروع', description: 'الوصف',
+  notifications: 'الإشعارات', markAllRead: 'تعليم الكل كمقروء', noNotifications: 'لا إشعارات',
+  aiAssistant: 'مساعد الذكاء الاصطناعي', askAi: 'اسأل المساعد…', send: 'إرسال',
+  aiNotConfigured: 'لم يُهيأ مزود ذكاء اصطناعي بعد في مساحة العمل هذه. أضفه من إعدادات الويب.',
+  repositories: 'المستودعات', security: 'الأمن', monitors: 'المراقبة', settings: 'الإعدادات',
+  profile: 'الملف الشخصي', language: 'اللغة', theme: 'المظهر', dark: 'داكن', light: 'فاتح', system: 'النظام',
+  apiUrl: 'عنوان API', logout: 'تسجيل الخروج', workspace: 'مساحة العمل', createWorkspace: 'إنشاء مساحة عمل',
+  workspaceName: 'اسم مساحة العمل', noWorkspace: 'لا مساحة عمل بعد — أنشئ أول مساحة لتبدأ.',
+  loading: 'جارٍ التحميل…', retry: 'إعادة المحاولة', offline: 'لا اتصال بالخادم. تحقق من الشبكة وعنوان API.',
+  cachedData: 'بيانات محفوظة (غير متصل)', error: 'حدث خطأ', refresh: 'تحديث',
+  channels: 'القنوات', message: 'رسالة…', noChannels: 'لا قنوات بعد', newChannel: 'قناة جديدة',
+  ci: 'CI', stars: 'نجوم', lastSync: 'آخر مزامنة', openIssues: 'قضايا مفتوحة',
+  openFindings: 'نتائج مفتوحة', criticalFindings: 'حرجة', highFindings: 'عالية', scans: 'فحوصات',
+  up: 'يعمل', down: 'متوقف', unknown: 'غير معروف', uptime: 'التوفر', responseMs: 'زمن الاستجابة',
+  biometricLock: 'القفل بالبصمة', biometricPrompt: 'افتح DevPilot AI', unlock: 'فتح',
+  pushNotifications: 'إشعارات Push', enablePush: 'تفعيل وتسجيل الجهاز',
+  pushNote: 'يُسجَّل الجهاز في الخادم؛ الإرسال الفعلي يحتاج EAS وشهادات المتاجر.',
+  pushRegistered: 'تم تسجيل الجهاز', pushDenied: 'رُفض إذن الإشعارات',
+  version: 'الإصدار', selectProject: 'اختر مشروعاً', allProjects: 'كل المشاريع',
+  conflict: 'تعارض تعديل — أُعيد التحميل، حاول مجدداً', due: 'الاستحقاق',
+} as const;
+export type TKey = keyof typeof ar;
+const en: Record<TKey, string> = {
+  appName: 'DevPilot AI', tagline: 'Build Smarter. Ship Faster.',
+  login: 'Sign in', register: 'Create account', name: 'Name', email: 'Email',
+  password: 'Password', noAccount: 'No account? Create one', haveAccount: 'Have an account? Sign in',
+  dashboard: 'Dashboard', projects: 'Projects', board: 'Board', chat: 'Chat', more: 'More',
+  tasks: 'Tasks', openTasks: 'Open tasks', overdue: 'Overdue', done: 'Done', members: 'Members',
+  activeProjects: 'Active projects', progress: 'Progress', recentActivity: 'Recent activity',
+  todo: 'To do', in_progress: 'In progress', in_review: 'In review', doneStatus: 'Done',
+  newTask: 'New task', taskTitle: 'Task title', create: 'Create', cancel: 'Cancel', save: 'Save',
+  priority: 'Priority', low: 'Low', medium: 'Medium', high: 'High', critical: 'Critical',
+  moveLeft: 'Move back', moveRight: 'Move forward', noTasks: 'No tasks here', noProjects: 'No projects yet',
+  newProject: 'New project', projectName: 'Project name', description: 'Description',
+  notifications: 'Notifications', markAllRead: 'Mark all read', noNotifications: 'No notifications',
+  aiAssistant: 'AI Assistant', askAi: 'Ask the assistant…', send: 'Send',
+  aiNotConfigured: 'No AI provider is configured in this workspace yet. Add one from the web settings.',
+  repositories: 'Repositories', security: 'Security', monitors: 'Monitoring', settings: 'Settings',
+  profile: 'Profile', language: 'Language', theme: 'Theme', dark: 'Dark', light: 'Light', system: 'System',
+  apiUrl: 'API URL', logout: 'Sign out', workspace: 'Workspace', createWorkspace: 'Create workspace',
+  workspaceName: 'Workspace name', noWorkspace: 'No workspace yet — create your first to begin.',
+  loading: 'Loading…', retry: 'Retry', offline: 'Cannot reach the server. Check your network and API URL.',
+  cachedData: 'Cached data (offline)', error: 'Something went wrong', refresh: 'Refresh',
+  channels: 'Channels', message: 'Message…', noChannels: 'No channels yet', newChannel: 'New channel',
+  ci: 'CI', stars: 'stars', lastSync: 'Last sync', openIssues: 'open issues',
+  openFindings: 'Open findings', criticalFindings: 'Critical', highFindings: 'High', scans: 'Scans',
+  up: 'Up', down: 'Down', unknown: 'Unknown', uptime: 'Uptime', responseMs: 'Response',
+  biometricLock: 'Biometric lock', biometricPrompt: 'Unlock DevPilot AI', unlock: 'Unlock',
+  pushNotifications: 'Push notifications', enablePush: 'Enable & register device',
+  pushNote: 'The device is registered on the server; actual sending needs EAS and store certificates.',
+  pushRegistered: 'Device registered', pushDenied: 'Notification permission denied',
+  version: 'Version', selectProject: 'Select a project', allProjects: 'All projects',
+  conflict: 'Edit conflict — reloaded, try again', due: 'Due',
+};
+export const dict: Record<Lang, Record<TKey, string>> = { ar, en };
+export const t = (lang: Lang, key: TKey): string => dict[lang][key] ?? dict.en[key] ?? key;
+export const statusKey = (s: string): TKey =>
+  s === 'done' ? 'doneStatus' : (['todo', 'in_progress', 'in_review'].includes(s) ? (s as TKey) : 'todo');
