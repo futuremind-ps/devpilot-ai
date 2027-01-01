@@ -2,7 +2,7 @@
 
 Honest, evidence-based status. Update only from actual runs; name the command and date for every claim. Intent lives in PROJECT_PLAN.md — this file is proof.
 
-Last updated: 2027-01-01 (Phase 8 production readiness: hardening, Super Admin, marketing site, CI/Docker/backup templates, PRODUCTION_READINESS.md)
+Last updated: 2027-01-01 (Phase 8 production readiness; code pushed to GitHub futuremind-ps/devpilot-ai main — 170/172 files; .github/workflows/ci.yml blocked by integration workflows permission, apps/web/tsconfig.tsbuildinfo excluded as build artifact; mobile icon/splash PNGs not yet uploaded)
 
 ## Phase status
 
@@ -27,7 +27,7 @@ Legend: ✅ complete & verified · 🚧 in progress · ⏳ not started · ⛔ bl
 - Passwords: argon2id for new hashes; legacy scrypt hashes still verify.
 - Access tokens expire after 15m; refresh tokens (30d, hashed, rotated, reuse = family revocation) are returned in the JSON body for this phase — httpOnly cookie transport is still pending.
 - Invitation raw token is returned once to the inviter (no email delivery yet).
-- No deployment, no GitHub push, no paid resources, no real secrets, no open-source license (commercial, terms pending).
+- No deployment, no paid resources, no real secrets, no open-source license (commercial, terms pending). GitHub push done 2027-01-01 to futuremind-ps/devpilot-ai (main); CI workflow file pending manual add (integration lacks workflows permission), so GitHub Actions has not run yet.
 - `DocumentChunk.embedding` is Json until the pgvector migration; similarity is app-layer cosine. No RLS yet (app-layer tenant checks + tests).
 - Billing: no Stripe (or other) payment account configured — `POST .../billing/checkout` returns `503 payment_not_configured`, webhook `503` without `STRIPE_WEBHOOK_SECRET`; manual/offline payment recording is the working path. Paid subscribe starts a 14-day trial + issued invoice; no card data is ever accepted or stored.
 - Chat: no file attachments yet (text messages, reactions, pins, mentions, SSE). Automation runs in-process (no queue/worker); overdue sweep is manual via endpoint.
