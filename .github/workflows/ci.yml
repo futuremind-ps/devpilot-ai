@@ -1,0 +1,409 @@
+# DevPilot AI — continuous integration (Phase 9 hardened).
+#
+# Jobs: secret scan (grep gate + gitleaks report), lint/syntax,
+# build+test (Node 22+24), mobile, integration against real
+# Postgres+Redis services, SAST (Semgrep, report-only until triaged),
+# container build + Trivy scan. Deployment is NOT here: see
+# deploy-staging.yml (manual, protected environment, disabled step).
+# No secrets are required by any job; credential-looking values are
+# labelled CI dummies for throwaway service containers.
+#
+# Gate policy (documented decision):
+#   GATE (fails PR): grep secret scan, typecheck, tests, builds,
+#     integration smoke, npm audit critical, Trivy CRITICAL fixable.
+#   REPORT-ONLY (visible, non-blocking): npm audit high, gitleaks,
+#     Semgrep, shellcheck, actionlint, hadolint, Trivy HIGH.
+#     Promote each to a gate after its first triage pass on GitHub;
+#     a permanently red build trains people to ignore CI.
+# Required-check names for branch protection: infrastructure/
+# BRANCH_PROTECTION.md.
+
+name: CI
+
+"on":
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# Least privilege: CI only reads the repository.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CI: "true"
+  NEXT_TELEMETRY_DISABLED: "1"
+
+jobs:
+  # ------------------------------------------------------------------
+  # Fast, dependency-free scan for high-confidence secret patterns
+  # (GATE), plus gitleaks over full history (report-only until its
+  # findings on dev placeholders are triaged/allowlisted).
+  # ------------------------------------------------------------------
+  secret-scan:
+    name: Secret scan (grep patterns)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # gitleaks scans history, not just the tip
+
+      - name: Fail on high-confidence secret patterns
+        shell: bash
+        run: |
+          set -uo pipefail
+          # Provider-shaped tokens only, to keep false positives near
+          # zero. Generic "password = ..." assignments are deliberately
+          # NOT matched: the repo legitimately contains dev placeholders
+          # (.env.example, docker-compose.yml) and test fixtures.
+          # Exclusions, documented:
+          #   - package-lock.json files (integrity hashes look random)
+          #   - this workflow file (it contains the patterns themselves)
+          #   - node_modules/.next/dist (build output, not source)
+          patterns='AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|sk-ant-[A-Za-z0-9_-]{20,}|sk-proj-[A-Za-z0-9_-]{20,}|sk_live_[A-Za-z0-9]{16,}|rk_live_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|-----BEGIN [A-Z ]*PRIVATE KEY-----'
+          if grep -RInE "$patterns" . \
+              --exclude-dir=node_modules \
+              --exclude-dir=.next \
+              --exclude-dir=dist \
+              --exclude-dir=.git \
+              --exclude='package-lock.json' \
+              --exclude='ci.yml'; then
+            echo "::error::Possible secret found above. Remove it, rotate the credential, and use environment variables / GitHub secrets instead."
+            exit 1
+          fi
+          echo "No high-confidence secret patterns found."
+
+      - name: Gitleaks (history scan, report-only until triaged)
+        continue-on-error: true
+        run: |
+          docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:latest \
+            detect --source /repo --redact --no-banner \
+            --report-format json --report-path /repo/gitleaks-report.json
+      - name: Upload gitleaks report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gitleaks-report
+          path: gitleaks-report.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # ------------------------------------------------------------------
+  # Lint & syntax. The repo has no ESLint/Prettier config or lint
+  # script today (verified Phase 9): this job runs `npm run lint`
+  # automatically if/when one is added, and meanwhile gates on shell
+  # + JS syntax and YAML validity of workflows/compose/load files.
+  # ------------------------------------------------------------------
+  lint:
+    name: Lint & syntax
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Lint script if present (root or workspaces)
+        shell: bash
+        run: |
+          set -euo pipefail
+          found=0
+          for pkg in package.json apps/api/package.json apps/web/package.json \
+                     packages/shared/package.json apps/mobile/package.json; do
+            if node -e "const p=require('./$pkg'); process.exit(p.scripts&&p.scripts.lint?0:1)"; then
+              echo "lint script found in $pkg — running it"
+              dir="$(dirname "$pkg")"
+              (cd "$dir" && npm run lint)
+              found=1
+            fi
+          done
+          if [ "$found" -eq 0 ]; then
+            echo "::notice::No lint script/config in repo yet; syntax checks below are the gate. Add ESLint/Prettier + a root lint script to enable real linting."
+          fi
+
+      - name: Shell + JS syntax (scripts/)
+        shell: bash
+        run: |
+          set -euo pipefail
+          for f in scripts/*.sh; do bash -n "$f"; echo "bash -n $f OK"; done
+          for f in scripts/*.mjs scripts/load/*.mjs scripts/load/*.js scripts/load/*.cjs; do
+            node --check "$f"; echo "node --check $f OK"
+          done
+
+      - name: YAML validity (workflows, compose, artillery)
+        shell: bash
+        run: |
+          ruby -ryaml -e 'ARGV.each { |f| YAML.load_file(f); puts "YAML OK #{f}" }' \
+            .github/workflows/*.yml docker-compose.yml docker-compose.prod.yml \
+            scripts/load/artillery.yml
+
+      - name: ShellCheck (report-only until verified clean)
+        continue-on-error: true
+        shell: bash
+        run: |
+          if command -v shellcheck >/dev/null; then
+            shellcheck scripts/backup-db.sh scripts/restore-db.sh
+          else
+            echo "shellcheck not on runner; skipped"
+          fi
+
+      - name: actionlint (report-only)
+        continue-on-error: true
+        run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:latest -color
+
+  # ------------------------------------------------------------------
+  # API + web + shared: install, typecheck, test, build, audit.
+  # Node 22 (Dockerfile line) and 24 (local dev version) matrix.
+  # ------------------------------------------------------------------
+  build-test:
+    name: Build & test (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install (npm ci)
+        run: npm ci
+
+      # Dependency audit policy: high = report-only, critical = gate
+      # (see header). Revisit with Dependabot enabled.
+      - name: Dependency audit — high (report only)
+        continue-on-error: true
+        run: npm audit --audit-level=high
+
+      - name: Dependency audit — critical (gate)
+        run: npm audit --audit-level=critical
+
+      - name: Build shared package
+        run: npm run build -w @devpilot/shared
+
+      - name: Generate Prisma client
+        env:
+          # Dummy: generate needs the variable, never connects.
+          DATABASE_URL: postgresql://ci:ci@localhost:5432/ci
+        run: npx prisma generate --schema packages/database/prisma/schema.prisma
+
+      - name: Typecheck (shared + api + web)
+        run: |
+          npm run typecheck -w @devpilot/shared
+          npm run typecheck -w @devpilot/api
+          npm run typecheck -w @devpilot/web
+
+      # API unit/HTTP tests run on the in-memory store; the real-DB
+      # path is covered by the integration job below.
+      - name: Test API
+        run: npm test
+
+      - name: Build API
+        run: npm run build -w @devpilot/api
+
+      - name: Build web
+        env:
+          NEXT_PUBLIC_API_URL: http://localhost:4000
+        run: npm run build -w @devpilot/web
+
+  # ------------------------------------------------------------------
+  # Integration: real Postgres (pgvector image, as in compose) +
+  # Redis services, Prisma migrations from scratch, API booted on
+  # the Prisma store, end-to-end smoke incl. tenant isolation.
+  # Redis is pinged to prove the service wiring; the API does not
+  # consume Redis yet (documented), so no Redis behavior is claimed.
+  # ------------------------------------------------------------------
+  integration:
+    name: Integration (Postgres + Redis services)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_DB: devpilot_ci
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci_dummy_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ci -d devpilot_ci"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      DATABASE_URL: postgresql://ci:ci_dummy_password@localhost:5432/devpilot_ci?schema=public
+      REDIS_URL: redis://localhost:6379
+      JWT_SECRET: ci-dummy-jwt-secret-not-for-production-0123456789
+      API_PORT: "4000"
+      RATE_LIMIT_MAX: "10000"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - name: Install (npm ci)
+        run: npm ci
+      - name: Build shared + generate Prisma client
+        run: |
+          npm run build -w @devpilot/shared
+          npx prisma generate --schema packages/database/prisma/schema.prisma
+      - name: Apply migrations from scratch (prisma migrate deploy)
+        run: npx prisma migrate deploy --schema packages/database/prisma/schema.prisma
+      - name: Build API
+        run: npm run build -w @devpilot/api
+      - name: Redis service responds to PING
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import socket
+          s = socket.create_connection(("127.0.0.1", 6379), timeout=5)
+          s.sendall(b"PING\r\n")
+          resp = s.recv(64)
+          print("redis:", resp)
+          assert b"PONG" in resp, resp
+          PY
+      - name: Boot API on Prisma store + integration smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          node apps/api/dist/main.js > api.log 2>&1 &
+          echo $! > api.pid
+          trap 'kill "$(cat api.pid)" 2>/dev/null || true; echo "--- api.log (tail) ---"; tail -n 50 api.log' EXIT
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:4000/api/v1/health >/dev/null; then break; fi
+            sleep 2
+            if [ "$i" -eq 30 ]; then echo "API did not become healthy"; exit 1; fi
+          done
+          BASE_URL=http://127.0.0.1:4000 EXPECT_STORE=postgres \
+            node scripts/integration-smoke.mjs
+
+  # ------------------------------------------------------------------
+  # Mobile (Expo): own lockfile, standalone install.
+  # ------------------------------------------------------------------
+  mobile:
+    name: Mobile typecheck & test (Node 22)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: apps/mobile
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/mobile/package-lock.json
+      - name: Install mobile (npm ci, standalone)
+        run: npm ci --workspaces=false --ignore-scripts
+      - name: Typecheck mobile
+        run: npm run typecheck
+      - name: Test mobile
+        run: npm test
+      - name: Dependency audit — mobile high (report only)
+        continue-on-error: true
+        run: npm audit --audit-level=high
+
+  # ------------------------------------------------------------------
+  # SAST: Semgrep (TypeScript/JavaScript/secrets rulesets).
+  # Report-only until the first findings are triaged; then drop
+  # continue-on-error and add --error. SARIF uploaded as artifact
+  # (upload to code scanning needs security-events: write + GHAS
+  # on private repos — enable deliberately, see BRANCH_PROTECTION).
+  # ------------------------------------------------------------------
+  sast:
+    name: SAST (Semgrep, report-only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Semgrep scan
+        continue-on-error: true
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src semgrep/semgrep:latest \
+            semgrep scan --config p/typescript --config p/javascript \
+              --config p/secrets --metrics=off \
+              --sarif --output semgrep.sarif \
+              --exclude node_modules --exclude apps/mobile/node_modules \
+              --exclude dist --exclude .next .
+      - name: Upload Semgrep SARIF
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: semgrep-sarif
+          path: semgrep.sarif
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # ------------------------------------------------------------------
+  # Container build + scan. This is also the first real verification
+  # that both Dockerfiles build (no Docker in the dev environment).
+  # Trivy: CRITICAL+fixable = gate; HIGH = report artifact.
+  # Images are built locally on the runner only — nothing is pushed.
+  # ------------------------------------------------------------------
+  container:
+    name: Container build & scan (Trivy)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Hadolint Dockerfiles (report-only)
+        continue-on-error: true
+        run: |
+          docker run --rm -i hadolint/hadolint:latest < apps/api/Dockerfile
+          docker run --rm -i hadolint/hadolint:latest < apps/web/Dockerfile
+
+      - name: Build API image
+        run: docker build -f apps/api/Dockerfile -t devpilot-api:ci .
+      - name: Build web image
+        run: |
+          docker build -f apps/web/Dockerfile -t devpilot-web:ci \
+            --build-arg NEXT_PUBLIC_API_URL=http://localhost:4000 .
+
+      - name: Trivy scan API image (CRITICAL fixable = gate)
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            aquasec/trivy:latest image --severity CRITICAL \
+            --ignore-unfixed --exit-code 1 --no-progress devpilot-api:ci
+      - name: Trivy scan web image (CRITICAL fixable = gate)
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            aquasec/trivy:latest image --severity CRITICAL \
+            --ignore-unfixed --exit-code 1 --no-progress devpilot-web:ci
+      - name: Trivy full report (HIGH+, report-only)
+        continue-on-error: true
+        run: |
+          for img in devpilot-api:ci devpilot-web:ci; do
+            docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+              aquasec/trivy:latest image --severity HIGH,CRITICAL \
+              --format json --no-progress "$img" > "trivy-${img%%:*}.json"
+          done
+      - name: Upload Trivy reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-reports
+          path: trivy-*.json
+          if-no-files-found: ignore
+          retention-days: 14
