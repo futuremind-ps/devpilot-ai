@@ -1,0 +1,111 @@
+# DevPilot AI — staging deployment (DISABLED / dry-run only).
+#
+# Nothing here deploys anything today, by design:
+#   * manual workflow_dispatch only (never on push/PR/schedule),
+#   * the job targets the GitHub `staging` environment — configure it
+#     with required reviewers + deployment-branch restriction in
+#     repo Settings > Environments (see infrastructure/
+#     BRANCH_PROTECTION.md) so a human approves every run,
+#   * the operator must type the confirmation phrase,
+#   * the actual deploy step is hard-disabled with `if: false`.
+#
+# To enable real staging deploys (owner approval required):
+#   1. Provision the staging host + domain + TLS (infrastructure/
+#      README.md first-boot sequence), create .env.production there.
+#   2. Add environment secrets to the `staging` environment:
+#      STAGING_HOST, STAGING_USER, STAGING_SSH_KEY (deploy-only key),
+#      and variables STAGING_PATH, STAGING_URL.
+#   3. Replace the disabled step with the reviewed SSH/compose
+#      commands (pull pinned image tag -> prisma migrate deploy ->
+#      compose up -d -> health smoke -> keep previous tag for
+#      rollback), remove `if: false`, and rehearse on staging.
+# Production gets its own workflow/environment later; never reuse
+# staging secrets or approval rules for production.
+
+name: Deploy staging (disabled)
+
+"on":
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type DEPLOY-STAGING to confirm (dry-run while disabled)'
+        required: true
+        type: string
+      image_tag:
+        description: 'Image tag to deploy (pinned tag or digest, never latest)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-staging
+  cancel-in-progress: false
+
+jobs:
+  deploy-staging:
+    name: Deploy to staging (dry-run)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Protected environment: required reviewers must approve in the
+    # GitHub UI before this job starts (configure in Settings).
+    environment:
+      name: staging
+      url: ${{ vars.STAGING_URL }}
+    steps:
+      - name: Validate confirmation and inputs
+        shell: bash
+        env:
+          CONFIRM: ${{ inputs.confirm }}
+          IMAGE_TAG: ${{ inputs.image_tag }}
+        run: |
+          set -euo pipefail
+          if [ "$CONFIRM" != "DEPLOY-STAGING" ]; then
+            echo "::error::Confirmation phrase mismatch; aborting."
+            exit 1
+          fi
+          if [ "$IMAGE_TAG" = "latest" ] || [ -z "$IMAGE_TAG" ]; then
+            echo "::error::image_tag must be a pinned tag/digest, not 'latest'."
+            exit 1
+          fi
+          echo "Confirmed dry-run for image tag: $IMAGE_TAG"
+
+      - name: Check staging configuration presence (names only)
+        shell: bash
+        env:
+          STAGING_HOST: ${{ secrets.STAGING_HOST }}
+          STAGING_USER: ${{ secrets.STAGING_USER }}
+          STAGING_SSH_KEY: ${{ secrets.STAGING_SSH_KEY }}
+          STAGING_PATH: ${{ vars.STAGING_PATH }}
+          STAGING_URL: ${{ vars.STAGING_URL }}
+        run: |
+          set -uo pipefail
+          missing=0
+          for name in STAGING_HOST STAGING_USER STAGING_SSH_KEY STAGING_PATH STAGING_URL; do
+            if [ -z "${!name:-}" ]; then
+              echo "::warning::$name is not configured in the staging environment"
+              missing=1
+            else
+              echo "$name: configured (value not printed)"
+            fi
+          done
+          if [ "$missing" -eq 1 ]; then
+            echo "Staging is not provisioned yet; dry-run stops here."
+          fi
+
+      - name: Deploy (DISABLED — enable only after owner approval)
+        if: false
+        shell: bash
+        run: |
+          echo "This step is intentionally disabled."
+          echo "See the header of this file for the enablement checklist."
+          exit 1
+
+      - name: Dry-run summary
+        shell: bash
+        run: |
+          echo "Dry-run complete. No host was contacted, nothing was deployed."
+          echo "Planned sequence once enabled: pull pinned images ->"
+          echo "prisma migrate deploy -> compose up -d -> /api/v1/health"
+          echo "smoke -> record deployed tag for rollback."
