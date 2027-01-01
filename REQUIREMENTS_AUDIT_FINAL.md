@@ -71,3 +71,9 @@ for all are complete and mock-tested; see OWNER_ACTIONS_ONLY.md.
 Full per-row table: REQUIREMENTS_AUDIT.md with the movements above.
 Evidence files: docs/phase10-*.md (8 worker reports),
 PHASE_10_PROGRESS.md, TEST_REPORT_FINAL.md.
+
+CI evidence (2027-01-01): run #19 green 8/8 on the Phase 9 workflow
+(real Postgres+Redis integration job passed). The new pgvector+Redis
+job in the Phase 10 ci.yml has not run (workflow upload pending), so
+pgvector/Redis requirement classifications are unchanged pending that
+run.

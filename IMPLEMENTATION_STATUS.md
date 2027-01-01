@@ -144,3 +144,17 @@ Coordinator-verified: npm test 193 pass + 8 skipped + 0 fail,
 typecheck exit 0, web build 21 routes, mobile 7/7. Audit 76/24/10/8/5
 of 123 (REQUIREMENTS_AUDIT_FINAL.md). Remaining: owner push approval,
 staging host, live credentials — OWNER_ACTIONS_ONLY.md.
+
+## Phase 10 push + CI (2027-01-01)
+Owner approved push. 289 text files pushed to main (`fa0811b`); stale
+pre-Phase-10 `apps/api/src/devpilot.controller.ts` deleted from GitHub
+(`ee62cb0`) — snapshot pushes do not delete, and it broke typecheck in
+CI run #6. CI run #19
+(https://github.com/futuremind-ps/devpilot-ai/actions/runs/53130526231)
+green 8/8: Secret scan, Lint & syntax, Build & test Node 22 + 24,
+Mobile, SAST, Integration (real Postgres + Redis), Container build &
+Trivy. NOTE: this ran the Phase 9 ci.yml; the Phase 10 ci.yml (new
+pgvector+Redis integration job) and deploy-staging.yml differ from
+GitHub and were rejected 403 (connector lacks workflows permission) —
+pending owner/browser upload. Dependabot opened 12 PRs after push;
+none merged.

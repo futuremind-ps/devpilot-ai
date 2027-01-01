@@ -184,3 +184,10 @@ RLS production wiring, backup/restore rehearsal, pen-test, legal.
 Verdict remains **Staging Ready / Integration Pending**, not
 Production Ready. `.github/workflows/deploy-staging.yml` could not be
 pushed through the connector (no workflows permission).
+
+Phase 10 update (2027-01-01): pushed to GitHub with owner approval;
+CI run #19 green 8/8 (incl. real Postgres+Redis integration, Docker
+build + Trivy). The Phase 10 ci.yml pgvector+Redis job has NOT run
+yet — workflow files cannot be pushed via the connector (403) and
+await browser upload. Verdict: Engineering Complete — External
+Integration & Deployment Validation Pending.
