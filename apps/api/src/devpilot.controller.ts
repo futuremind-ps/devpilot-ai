@@ -1,7 +1,35 @@
 import { Body, Controller, Delete, Get, Headers, Param, Patch, Post, Put, Query, Req, Res } from '@nestjs/common';
-import { DevPilotService } from './devpilot.service';
+import { DevPilotService, type AuthContext, type AuthHttpResult } from './devpilot.service';
+import { runWithSystemContext } from './prisma-store';
 
 type BodyDto = Record<string, unknown>;
+
+interface AuthReq {
+  headers: Record<string, string | string[] | undefined>;
+  ip?: string;
+  socket?: { remoteAddress?: string };
+}
+interface AuthRes { setHeader: (k: string, v: string | string[]) => void }
+
+const header = (req: AuthReq | undefined, name: string): string | undefined => {
+  const v = req?.headers?.[name];
+  return Array.isArray(v) ? v[0] : v;
+};
+/** Phase 9 auth context: client transport + IP/UA for login history.
+ *  x-forwarded-for is only trusted via Express trust-proxy (req.ip). */
+function authCtx(req?: AuthReq): AuthContext {
+  return {
+    ipAddress: req?.ip ?? req?.socket?.remoteAddress ?? null,
+    userAgent: header(req, 'user-agent') ?? null,
+    client: header(req, 'x-devpilot-client') ?? null,
+    cookieHeader: header(req, 'cookie'),
+    csrfHeader: header(req, 'x-csrf-token'),
+  };
+}
+function sendAuth(res: AuthRes, result: AuthHttpResult) {
+  if (result.cookies.length) res.setHeader('Set-Cookie', result.cookies);
+  return result.body;
+}
 
 /** REST API under /api/v1. Auth: Bearer JWT. Tenant + RBAC checks live in the service layer. */
 @Controller('api/v1')
@@ -21,48 +49,163 @@ export class DevPilotController {
   // Phase 8 platform / Super Admin. Authenticated non-allowlisted users get
   // 404 (surface not disclosed); see platform-service.ts.
   @Get('admin/summary') async adminSummary(@Headers('authorization') auth?: string) {
-    return this.svc.platform.summary(await this.svc.requireUser(auth));
+    const user = await this.svc.requireUser(auth);
+    return runWithSystemContext(() => this.svc.platform.summary(user));
   }
   @Get('admin/workspaces') async adminWorkspaces(
     @Headers('authorization') auth: string | undefined,
     @Query('limit') limit?: string, @Query('offset') offset?: string,
   ) {
-    return this.svc.platform.listWorkspaces(await this.svc.requireUser(auth), limit, offset);
+    const user = await this.svc.requireUser(auth);
+    return runWithSystemContext(() => this.svc.platform.listWorkspaces(user, limit, offset));
   }
   @Get('admin/feature-flags') async adminListFlags(@Headers('authorization') auth?: string) {
-    return this.svc.platform.listFeatureFlags(await this.svc.requireUser(auth));
+    const user = await this.svc.requireUser(auth);
+    return runWithSystemContext(() => this.svc.platform.listFeatureFlags(user));
   }
   @Put('admin/feature-flags/:key') async adminUpsertFlag(
     @Headers('authorization') auth: string | undefined,
     @Param('key') key: string, @Body() body: BodyDto,
   ) {
-    return this.svc.platform.upsertFeatureFlag(await this.svc.requireUser(auth), key, body ?? {});
+    const user = await this.svc.requireUser(auth);
+    return runWithSystemContext(() => this.svc.platform.upsertFeatureFlag(user, key, body ?? {}));
   }
   @Delete('admin/feature-flags/:key') async adminDeleteFlag(
     @Headers('authorization') auth: string | undefined, @Param('key') key: string,
   ) {
-    return this.svc.platform.deleteFeatureFlag(await this.svc.requireUser(auth), key);
+    const user = await this.svc.requireUser(auth);
+    return runWithSystemContext(() => this.svc.platform.deleteFeatureFlag(user, key));
   }
   @Get('admin/maintenance') async adminGetMaintenance(@Headers('authorization') auth?: string) {
-    return this.svc.platform.getMaintenance(await this.svc.requireUser(auth));
+    const user = await this.svc.requireUser(auth);
+    return runWithSystemContext(() => this.svc.platform.getMaintenance(user));
   }
   @Put('admin/maintenance') async adminSetMaintenance(
     @Headers('authorization') auth: string | undefined, @Body() body: BodyDto,
   ) {
-    return this.svc.platform.setMaintenance(await this.svc.requireUser(auth), body ?? {});
+    const user = await this.svc.requireUser(auth);
+    return runWithSystemContext(() => this.svc.platform.setMaintenance(user, body ?? {}));
+  }
+  // Phase 9 merge: email delivery log (platform admin, metadata only).
+  @Get('admin/email/deliveries') async adminEmailDeliveries(
+    @Headers('authorization') auth: string | undefined, @Query('limit') limit?: string,
+  ) {
+    return this.svc.emailDeliveries(await this.svc.requireUser(auth), limit);
   }
   @Get('admin/audit') async adminAudit(
     @Headers('authorization') auth: string | undefined, @Query('limit') limit?: string,
   ) {
-    return this.svc.platform.listAudit(await this.svc.requireUser(auth), limit);
+    const user = await this.svc.requireUser(auth);
+    return runWithSystemContext(() => this.svc.platform.listAudit(user, limit));
   }
 
-  @Post('auth/register') async register(@Body() body: BodyDto) { return this.svc.register(body ?? {}); }
-  @Post('auth/login') async login(@Body() body: BodyDto) { return this.svc.login(body ?? {}); }
+  // Phase 9 auth. Web client (x-devpilot-client: web) gets the refresh token
+  // only as an HttpOnly cookie + CSRF double-submit; mobile/API clients keep
+  // Bearer access + refresh token in the JSON body.
+  @Post('auth/register') async register(@Body() body: BodyDto, @Req() req: AuthReq, @Res({ passthrough: true }) res: AuthRes) {
+    return sendAuth(res, await this.svc.register(body ?? {}, authCtx(req)));
+  }
+  @Post('auth/login') async login(@Body() body: BodyDto, @Req() req: AuthReq, @Res({ passthrough: true }) res: AuthRes) {
+    return sendAuth(res, await this.svc.login(body ?? {}, authCtx(req)));
+  }
   @Get('auth/me') async me(@Headers('authorization') auth?: string) { return this.svc.me((await this.svc.requireUser(auth))); }
-  @Post('auth/refresh') async refresh(@Body() body: BodyDto) { return this.svc.refresh(body ?? {}); }
-  @Post('auth/logout') async logout(@Body() body: BodyDto) { return this.svc.logout(body ?? {}); }
-  @Post('auth/logout-all') async logoutAll(@Headers('authorization') auth?: string) { return this.svc.logoutAll(await this.svc.requireUser(auth)); }
+  // Account deletion (Phase 9): password re-entry (+MFA when enabled) in the
+  // body; sole-owner-with-members workspaces block with 409. See
+  // DevPilotService.deleteAccount for the documented policy.
+  @Delete('auth/me') async deleteMe(
+    @Headers('authorization') auth: string | undefined,
+    @Body() body: BodyDto, @Res({ passthrough: true }) res: AuthRes,
+  ) {
+    const result = await this.svc.deleteAccount(await this.svc.requireUser(auth), body ?? {});
+    res.setHeader('Set-Cookie', this.svc.clearAuthCookies());
+    return result;
+  }
+  @Post('auth/refresh') async refresh(@Body() body: BodyDto, @Req() req: AuthReq, @Res({ passthrough: true }) res: AuthRes) {
+    return sendAuth(res, await this.svc.refresh(body ?? {}, authCtx(req)));
+  }
+  @Get('auth/csrf') async csrf(@Req() req: AuthReq) { return this.svc.csrfBootstrap(authCtx(req)); }
+  @Post('auth/logout') async logout(@Body() body: BodyDto, @Req() req: AuthReq, @Res({ passthrough: true }) res: AuthRes) {
+    const result = await this.svc.logout(body ?? {}, authCtx(req));
+    res.setHeader('Set-Cookie', this.svc.clearAuthCookies());
+    return result;
+  }
+  @Post('auth/logout-all') async logoutAll(@Headers('authorization') auth: string | undefined, @Res({ passthrough: true }) res: AuthRes) {
+    const result = await this.svc.logoutAll(await this.svc.requireUser(auth));
+    res.setHeader('Set-Cookie', this.svc.clearAuthCookies());
+    return result;
+  }
+  @Post('auth/email-verification/request') async requestEmailVerification(
+    @Headers('authorization') auth: string | undefined, @Body() body: BodyDto,
+  ) {
+    return this.svc.requestEmailVerification(await this.svc.requireUser(auth), body ?? {});
+  }
+  @Post('auth/email-verification/confirm') async confirmEmailVerification(@Body() body: BodyDto) {
+    return this.svc.confirmEmailVerification(body ?? {});
+  }
+  @Post('auth/password-reset/request') async requestPasswordReset(@Body() body: BodyDto) {
+    return this.svc.requestPasswordReset(body ?? {});
+  }
+  @Post('auth/password-reset/confirm') async confirmPasswordReset(@Body() body: BodyDto, @Req() req: AuthReq) {
+    return this.svc.confirmPasswordReset(body ?? {}, authCtx(req));
+  }
+  @Get('auth/mfa/status') async mfaStatus(@Headers('authorization') auth?: string) {
+    return this.svc.mfaStatus(await this.svc.requireUser(auth));
+  }
+  @Post('auth/mfa/totp/setup') async setupTotp(@Headers('authorization') auth?: string) {
+    return this.svc.setupTotp(await this.svc.requireUser(auth));
+  }
+  @Post('auth/mfa/totp/confirm') async confirmTotp(@Headers('authorization') auth: string | undefined, @Body() body: BodyDto) {
+    return this.svc.confirmTotp(await this.svc.requireUser(auth), body ?? {});
+  }
+  @Post('auth/mfa/totp/disable') async disableTotp(@Headers('authorization') auth: string | undefined, @Body() body: BodyDto) {
+    return this.svc.disableTotp(await this.svc.requireUser(auth), body ?? {});
+  }
+  @Post('auth/mfa/verify') async verifyMfa(@Body() body: BodyDto, @Req() req: AuthReq, @Res({ passthrough: true }) res: AuthRes) {
+    return sendAuth(res, await this.svc.verifyMfaLogin(body ?? {}, authCtx(req)));
+  }
+  @Get('auth/sessions') async listSessions(@Headers('authorization') auth: string | undefined, @Headers('x-devpilot-session') sessionId?: string) {
+    return this.svc.listSessions(await this.svc.requireUser(auth), sessionId);
+  }
+  @Delete('auth/sessions/:id') async revokeSession(@Headers('authorization') auth: string | undefined, @Param('id') id: string) {
+    return this.svc.revokeSession(await this.svc.requireUser(auth), id);
+  }
+  @Post('auth/sessions/revoke-others') async revokeOtherSessions(
+    @Headers('authorization') auth: string | undefined,
+    @Headers('x-devpilot-session') sessionId: string | undefined,
+    @Body() body: BodyDto,
+  ) {
+    return this.svc.revokeOtherSessions(await this.svc.requireUser(auth), body ?? {}, sessionId);
+  }
+  @Get('auth/login-history') async loginHistory(@Headers('authorization') auth?: string) {
+    return this.svc.loginHistory(await this.svc.requireUser(auth));
+  }
+  @Get('auth/oauth/accounts') async oauthAccounts(@Headers('authorization') auth?: string) {
+    return this.svc.listOAuthAccounts(await this.svc.requireUser(auth));
+  }
+  @Get('auth/oauth/providers') async oauthProviders() { return this.svc.oauthProviders(); }
+  @Get('auth/oauth/:provider') async oauthAuthorize(
+    @Param('provider') provider: string, @Headers('authorization') auth?: string,
+  ) {
+    // Optional Bearer = link mode (attach provider to the signed-in account).
+    const user = auth ? await this.svc.requireUser(auth) : undefined;
+    return this.svc.oauthAuthorize(provider, user);
+  }
+  @Post('auth/oauth/:provider/callback') async oauthCallback(
+    @Param('provider') provider: string, @Body() body: BodyDto,
+    @Req() req: AuthReq, @Res({ passthrough: true }) res: AuthRes,
+  ) {
+    return sendAuth(res, await this.svc.oauthCallback(provider, body ?? {}, authCtx(req)));
+  }
+  @Get('auth/oauth/:provider/callback') async oauthCallbackGet(
+    @Param('provider') provider: string,
+    @Query('code') code: string | undefined, @Query('state') state: string | undefined,
+    @Req() req: AuthReq, @Res({ passthrough: true }) res: AuthRes,
+  ) {
+    return sendAuth(res, await this.svc.oauthCallback(provider, { code, state }, authCtx(req)));
+  }
+  // Passkeys/WebAuthn: partial (data model only) — explicit 501, never faked.
+  @Get('auth/passkeys/status') async passkeysStatus() { return this.svc.passkeysStatus(); }
+  @Post('auth/passkeys/register/options') async passkeysOptions() { return this.svc.passkeysNotImplemented(); }
   @Post('invitations/accept') async acceptInvitation(@Headers('authorization') auth: string | undefined, @Body() body: BodyDto) {
     return this.svc.acceptInvitation(await this.svc.requireUser(auth), body ?? {});
   }
@@ -263,8 +406,35 @@ export class DevPilotController {
   @Post('ai/project-drafts/:id/discard') async discardProjectDraft(@Headers('authorization') auth: string | undefined, @Param('id') id: string) {
     return this.svc.ai.discardProjectDraft(await this.svc.requireUser(auth), id);
   }
+  // Phase 9 merge: wrapper parses PDF/DOCX/CSV/JSON/code uploads (rag
+  // parsers) before the existing text ingest; plain text is unchanged.
   @Post('workspaces/:id/ai/documents') async createAiDocument(@Headers('authorization') auth: string | undefined, @Param('id') id: string, @Body() body: BodyDto) {
-    return this.svc.ai.createDocument(await this.svc.requireUser(auth), id, body ?? {});
+    return this.svc.createAiDocument(await this.svc.requireUser(auth), id, body ?? {});
+  }
+  // Phase 9 merge: per-provider AI test-connection (ai:manage).
+  @Post('ai/providers/:id/test-connection') async testAiProviderConnection(
+    @Headers('authorization') auth: string | undefined, @Param('id') id: string, @Body() body: BodyDto,
+  ) {
+    return this.svc.testAiProviderConnection(await this.svc.requireUser(auth), id, body ?? {});
+  }
+  // Phase 9 merge: GitHub App status + installation repositories.
+  @Get('workspaces/:id/integrations/github-app/status') async githubAppStatus(
+    @Headers('authorization') auth: string | undefined, @Param('id') id: string,
+  ) {
+    return this.svc.githubAppStatus(await this.svc.requireUser(auth), id);
+  }
+  @Get('workspaces/:id/integrations/github-app/installations/:installationId/repositories')
+  async githubAppInstallationRepos(
+    @Headers('authorization') auth: string | undefined, @Param('id') id: string,
+    @Param('installationId') installationId: string,
+  ) {
+    return this.svc.githubAppInstallationRepos(await this.svc.requireUser(auth), id, installationId);
+  }
+  // Phase 9 merge: Expo push test-send to the admin's own devices.
+  @Post('workspaces/:id/integrations/push/test-send') async pushTestSend(
+    @Headers('authorization') auth: string | undefined, @Param('id') id: string, @Body() body: BodyDto,
+  ) {
+    return this.svc.pushTestSend(await this.svc.requireUser(auth), id, body ?? {});
   }
   @Get('workspaces/:id/ai/documents') async listAiDocuments(@Headers('authorization') auth: string | undefined, @Param('id') id: string) {
     return this.svc.ai.listDocuments(await this.svc.requireUser(auth), id);

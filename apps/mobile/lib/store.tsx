@@ -25,10 +25,19 @@ export const storage: KVStorage = Platform.OS === 'web'
 const SETTINGS_KEY = 'devpilot.settings';
 interface Settings { apiUrl: string; lang: Lang; theme: ThemePref; workspaceId: string | null; biometric: boolean }
 const defaultApiUrl = (): string => {
+  // EAS build profiles inject EXPO_PUBLIC_API_URL (inlined by Metro at
+  // bundle time) so preview/production builds point at staging/prod without
+  // editing app.json; it wins over extra.apiUrl. Preview/production
+  // profiles deliberately set no value in eas.json — the owner must supply
+  // the real HTTPS API URL (eas env / profile env) before building, and a
+  // build without it falls back to the localhost dev default below, which
+  // must never ship. Note: a previously persisted Settings API URL still
+  // overrides this default on existing installs.
+  const fromEnv = process.env.EXPO_PUBLIC_API_URL;
   const extra = (Constants.expoConfig?.extra as { apiUrl?: string } | undefined)?.apiUrl;
   // Android emulator reaches the host via 10.0.2.2; a physical device needs
   // the LAN address — both are editable in Settings.
-  const base = extra ?? 'http://localhost:4000/api/v1';
+  const base = fromEnv ?? extra ?? 'http://localhost:4000/api/v1';
   return Platform.OS === 'android' ? base.replace('localhost', '10.0.2.2') : base;
 };
 const defaults: Settings = { apiUrl: defaultApiUrl(), lang: 'ar', theme: 'dark', workspaceId: null, biometric: false };

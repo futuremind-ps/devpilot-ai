@@ -1,12 +1,58 @@
 import type { AiCodeReview, AiConversation, AiDocument, AiFeatureModels, AiMessage, AiProjectDraft, AiProvider, AiProviderKind, AppNotification, Integration, Label, Milestone, Project, RepoBranch, RepoCheckRun, RepoCommit, RepoIssue, RepoProvider, RepoPullRequest, RepoRelease, Repository, SecurityFinding, SecurityScan, ApiMonitor, Incident, MonitorCheck, Sprint, Task, TaskComment, TaskDependency, WorkspaceRole } from '@devpilot/shared';
 
-export interface UserRecord { id: string; email: string; name: string; passwordHash: string; createdAt: string }
+export interface UserRecord {
+  id: string; email: string; name: string; passwordHash: string; createdAt: string;
+  // Phase 9 auth. Optional so pre-Phase-9 rows/fixtures stay valid.
+  emailVerifiedAt?: string | null;
+  failedLoginCount?: number;
+  lockoutLevel?: number;
+  lockedUntil?: string | null;
+  /** AES-256-GCM ciphertext of the base32 TOTP secret; never serialized. */
+  totpSecretEnc?: string | null;
+  totpEnabledAt?: string | null;
+  lastLoginAt?: string | null;
+  /** Phase 9 account deletion: set on the anonymized tombstone row. The
+   *  row itself is retained (pseudonymized) so shared-workspace content,
+   *  billing history and the audit log keep a stable actor reference;
+   *  email/name/password/MFA/sessions/devices are erased. See
+   *  DevPilotService.deleteAccount for the full policy. */
+  deletedAt?: string | null;
+}
 export interface WorkspaceRecord { id: string; name: string; slug: string; ownerId: string; createdAt: string }
 export interface MemberRecord { workspaceId: string; userId: string; role: WorkspaceRole; createdAt: string }
 export interface SessionRecord {
   id: string; userId: string; tokenHash: string; familyId: string;
   replacedById: string | null; rotatedAt: string | null; revokedAt: string | null;
   expiresAt: string; createdAt: string;
+  // Phase 9: device/session management metadata (from login request).
+  userAgent?: string | null; ipAddress?: string | null; lastUsedAt?: string | null;
+}
+
+// Phase 9 auth records. Raw tokens/codes are never stored, only SHA-256 hashes.
+export type AuthTokenPurpose = 'email_verification' | 'password_reset';
+export interface AuthTokenRecord {
+  id: string; userId: string; purpose: AuthTokenPurpose; tokenHash: string;
+  expiresAt: string; usedAt: string | null; createdAt: string;
+}
+export interface LoginEventRecord {
+  id: string; userId: string | null; email: string; success: boolean;
+  reason: string; ipAddress: string | null; userAgent: string | null;
+  suspicious: boolean; createdAt: string;
+}
+export interface RecoveryCodeRecord {
+  id: string; userId: string; codeHash: string; usedAt: string | null; createdAt: string;
+}
+export type OAuthProviderName = 'google' | 'github' | 'microsoft';
+export interface OAuthAccountRecord {
+  id: string; userId: string; provider: OAuthProviderName; providerAccountId: string;
+  email: string | null; createdAt: string; updatedAt: string;
+}
+/** Delivery bookkeeping for auth mail. Metadata only — never the raw token.
+ *  status 'returned_once_no_email_provider' is the honest interim state until
+ *  an email provider is configured; nothing here claims a message was sent. */
+export interface AuthDeliveryRecord {
+  id: string; userId: string | null; purpose: AuthTokenPurpose; channel: string;
+  status: string; createdAt: string;
 }
 export type InvitationStatus = 'pending' | 'accepted' | 'expired' | 'revoked';
 export interface InvitationRecord {
@@ -77,6 +123,31 @@ export interface PlatformCounts {
   automations: number; automationsActive: number;
 }
 
+/** Phase 9 account deletion plan, decided by the service after password/MFA
+ *  re-entry and the sole-owner policy check (409 there, never here). The
+ *  store executes it atomically where the backend allows (one Prisma
+ *  transaction; in-memory is single-process). */
+export interface DeleteAccountPlan {
+  /** Workspaces where the user is the only member: deleted with the account. */
+  soleWorkspaceIds: string[];
+  /** Workspaces the user owns (ownerId) where another owner member exists:
+   *  ownership (ownerId) moves to that member before membership removal. */
+  ownershipTransfers: Array<{ workspaceId: string; newOwnerId: string }>;
+  /** Tombstone email replacing the real one (frees the real email). */
+  anonymizedEmail: string;
+  /** Real email, only so historical rows (login events, invitations, audit
+   *  metadata) can be scrubbed of it. Never persisted by this operation. */
+  originalEmail: string;
+  at: string;
+}
+export interface DeleteAccountResult {
+  deletedWorkspaces: number;
+  removedMemberships: number;
+  transferredWorkspaces: number;
+  revokedSessions: number;
+  deletedDevices: number;
+}
+
 /**
  * Repository boundary. Production implementation is PrismaStore
  * (PostgreSQL, selected when DATABASE_URL is set). InMemoryStore exists ONLY
@@ -88,6 +159,26 @@ export interface Store {
   createUser(u: UserRecord): Promise<void>;
   findUserByEmail(email: string): Promise<UserRecord | undefined>;
   findUserById(id: string): Promise<UserRecord | undefined>;
+  /** Phase 9: persist auth fields (password, verification, lockout, TOTP). */
+  updateUser(u: UserRecord): Promise<void>;
+  createAuthToken(t: AuthTokenRecord): Promise<void>;
+  findAuthTokenByHash(tokenHash: string): Promise<AuthTokenRecord | undefined>;
+  updateAuthToken(t: AuthTokenRecord): Promise<void>;
+  /** Invalidate outstanding tokens of one purpose (new request supersedes). */
+  invalidateAuthTokens(userId: string, purpose: AuthTokenPurpose, at: string): Promise<number>;
+  createLoginEvent(e: LoginEventRecord): Promise<void>;
+  listLoginEvents(userId: string, limit: number): Promise<LoginEventRecord[]>;
+  replaceRecoveryCodes(userId: string, codes: RecoveryCodeRecord[]): Promise<void>;
+  listRecoveryCodes(userId: string): Promise<RecoveryCodeRecord[]>;
+  updateRecoveryCode(c: RecoveryCodeRecord): Promise<void>;
+  findOAuthAccount(provider: OAuthProviderName, providerAccountId: string): Promise<OAuthAccountRecord | undefined>;
+  listOAuthAccounts(userId: string): Promise<OAuthAccountRecord[]>;
+  createOAuthAccount(a: OAuthAccountRecord): Promise<void>;
+  createAuthDelivery(d: AuthDeliveryRecord): Promise<void>;
+  listSessions(userId: string): Promise<SessionRecord[]>;
+  findSessionById(id: string): Promise<SessionRecord | undefined>;
+  /** Revoke all sessions except one family (the caller's current session). */
+  revokeOtherSessions(userId: string, keepFamilyId: string, at: string): Promise<number>;
   createWorkspace(w: WorkspaceRecord, owner: MemberRecord): Promise<void>;
   findWorkspace(id: string): Promise<WorkspaceRecord | undefined>;
   listWorkspacesForUser(userId: string): Promise<Array<{ workspace: WorkspaceRecord; role: WorkspaceRole }>>;
@@ -237,6 +328,12 @@ export interface Store {
   platformCounts(): Promise<PlatformCounts>;
   /** Audit rows for platform-admin actions (action prefix "admin."). */
   listAdminAudit(limit: number): Promise<AuditRecord[]>;
+  /** Phase 9: execute an account deletion (see DeleteAccountPlan). Erases
+   *  sessions/devices/auth tokens/recovery codes/OAuth links/login events,
+   *  removes memberships, deletes sole-member workspaces, transfers
+   *  ownership where planned, and anonymizes the user row into a tombstone
+   *  (deletedAt set). Audit rows are retained with the email scrubbed. */
+  deleteAccount(userId: string, plan: DeleteAccountPlan): Promise<DeleteAccountResult>;
 }
 
 export class InMemoryStore implements Store {
@@ -281,8 +378,63 @@ export class InMemoryStore implements Store {
   private business = new Map<BusinessEntityKind, Map<string, BusinessRecord>>();
   private pushDevices = new Map<string, PushDeviceRecord>();
   private featureFlags = new Map<string, FeatureFlagRecord>();
+  private authTokens = new Map<string, AuthTokenRecord>();
+  private loginEvents: LoginEventRecord[] = [];
+  private recoveryCodes = new Map<string, RecoveryCodeRecord>();
+  private oauthAccounts = new Map<string, OAuthAccountRecord>();
+  private authDeliveries: AuthDeliveryRecord[] = [];
 
   async createUser(u: UserRecord) { this.users.set(u.id, u); }
+  async updateUser(u: UserRecord) { this.users.set(u.id, { ...u }); }
+  async createAuthToken(t: AuthTokenRecord) { this.authTokens.set(t.id, { ...t }); }
+  async findAuthTokenByHash(tokenHash: string) {
+    const t = [...this.authTokens.values()].find((x) => x.tokenHash === tokenHash);
+    return t ? { ...t } : undefined;
+  }
+  async updateAuthToken(t: AuthTokenRecord) { this.authTokens.set(t.id, { ...t }); }
+  async invalidateAuthTokens(userId: string, purpose: AuthTokenPurpose, at: string) {
+    let n = 0;
+    for (const t of this.authTokens.values()) {
+      if (t.userId === userId && t.purpose === purpose && !t.usedAt) { t.usedAt = at; n++; }
+    }
+    return n;
+  }
+  async createLoginEvent(e: LoginEventRecord) { this.loginEvents.push({ ...e }); }
+  async listLoginEvents(userId: string, limit: number) {
+    return this.loginEvents.filter((e) => e.userId === userId).slice(-limit).reverse().map((e) => ({ ...e }));
+  }
+  async replaceRecoveryCodes(userId: string, codes: RecoveryCodeRecord[]) {
+    for (const [k, c] of [...this.recoveryCodes.entries()]) if (c.userId === userId) this.recoveryCodes.delete(k);
+    for (const c of codes) this.recoveryCodes.set(c.id, { ...c });
+  }
+  async listRecoveryCodes(userId: string) {
+    return [...this.recoveryCodes.values()].filter((c) => c.userId === userId).map((c) => ({ ...c }));
+  }
+  async updateRecoveryCode(c: RecoveryCodeRecord) { this.recoveryCodes.set(c.id, { ...c }); }
+  async findOAuthAccount(provider: OAuthProviderName, providerAccountId: string) {
+    const a = [...this.oauthAccounts.values()].find((x) => x.provider === provider && x.providerAccountId === providerAccountId);
+    return a ? { ...a } : undefined;
+  }
+  async listOAuthAccounts(userId: string) {
+    return [...this.oauthAccounts.values()].filter((a) => a.userId === userId).map((a) => ({ ...a }));
+  }
+  async createOAuthAccount(a: OAuthAccountRecord) { this.oauthAccounts.set(a.id, { ...a }); }
+  async createAuthDelivery(d: AuthDeliveryRecord) { this.authDeliveries.push({ ...d }); }
+  async listSessions(userId: string) {
+    return [...this.sessions.values()].filter((s) => s.userId === userId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt)).map((s) => ({ ...s }));
+  }
+  async findSessionById(id: string) {
+    const s = this.sessions.get(id);
+    return s ? { ...s } : undefined;
+  }
+  async revokeOtherSessions(userId: string, keepFamilyId: string, at: string) {
+    let n = 0;
+    for (const s of this.sessions.values()) {
+      if (s.userId === userId && s.familyId !== keepFamilyId && !s.revokedAt && !s.rotatedAt) { s.revokedAt = at; n++; }
+    }
+    return n;
+  }
   async findUserByEmail(email: string) { return [...this.users.values()].find((u) => u.email === email); }
   async findUserById(id: string) { return this.users.get(id); }
   async createWorkspace(w: WorkspaceRecord, owner: MemberRecord) { this.workspaces.set(w.id, w); this.members.push(owner); }
@@ -641,7 +793,7 @@ export class InMemoryStore implements Store {
     const automations = [...(this.business.get('automation')?.values() ?? [])];
     return {
       workspaces: this.workspaces.size,
-      users: this.users.size,
+      users: [...this.users.values()].filter((u) => !u.deletedAt).length,
       projects: this.projects.size,
       monitors: this.monitors.size,
       monitorsEnabled: [...this.monitors.values()].filter((m) => m.enabled).length,
@@ -651,5 +803,118 @@ export class InMemoryStore implements Store {
   }
   async listAdminAudit(limit: number) {
     return this.audit.filter((a) => a.action.startsWith('admin.')).slice(-limit).reverse();
+  }
+
+  /** Phase 9 account deletion (in-memory mirror of the Prisma transaction). */
+  async deleteAccount(userId: string, plan: DeleteAccountPlan): Promise<DeleteAccountResult> {
+    const sole = new Set(plan.soleWorkspaceIds);
+    const membershipsBefore = this.members.filter((m) => m.userId === userId).length;
+    // Personal credentials / devices / history: erased outright.
+    let revokedSessions = 0;
+    for (const [k, s] of [...this.sessions.entries()]) {
+      if (s.userId === userId) { if (!s.revokedAt) revokedSessions++; this.sessions.delete(k); }
+    }
+    let deletedDevices = 0;
+    for (const [k, d] of [...this.pushDevices.entries()]) {
+      if (d.userId === userId) { deletedDevices++; this.pushDevices.delete(k); }
+    }
+    for (const [k, t] of [...this.authTokens.entries()]) if (t.userId === userId) this.authTokens.delete(k);
+    for (const [k, c] of [...this.recoveryCodes.entries()]) if (c.userId === userId) this.recoveryCodes.delete(k);
+    for (const [k, a] of [...this.oauthAccounts.entries()]) if (a.userId === userId) this.oauthAccounts.delete(k);
+    this.loginEvents = this.loginEvents.filter((e) => e.userId !== userId && e.email !== plan.originalEmail);
+    this.authDeliveries = this.authDeliveries.filter((d) => d.userId !== userId);
+    for (const [k, n] of [...this.notifications.entries()]) if (n.userId === userId) this.notifications.delete(k);
+    // Invitations the user sent (any remaining workspace) or received by
+    // email must not outlive the account (token hashes included).
+    for (const [k, i] of [...this.invitations.entries()]) {
+      if (i.invitedById === userId || i.email === plan.originalEmail) this.invitations.delete(k);
+    }
+    // Sole-member workspaces: purge every tenant-scoped collection.
+    for (const wsId of sole) this.purgeWorkspace(wsId);
+    // Ownership transfers, then membership removal everywhere else.
+    let transferredWorkspaces = 0;
+    for (const tr of plan.ownershipTransfers) {
+      const ws = this.workspaces.get(tr.workspaceId);
+      if (ws && ws.ownerId === userId) { ws.ownerId = tr.newOwnerId; transferredWorkspaces++; }
+    }
+    this.members = this.members.filter((m) => m.userId !== userId);
+    const removedMemberships = membershipsBefore - sole.size;
+    // Shared-workspace traces: unassign tasks, drop the user's private AI
+    // conversations, pseudonymize chat author names; authored content
+    // itself stays (tombstone actor), as documented in the policy.
+    for (const t of this.tasks.values()) if (t.assigneeId === userId) t.assigneeId = null;
+    for (const c of this.comments.values()) if (c.authorId === userId) c.authorName = 'Deleted user';
+    for (const [k, c] of [...this.aiConversations.entries()]) {
+      if (c.userId === userId) {
+        this.aiConversations.delete(k);
+        for (const [mk, m] of [...this.aiMessages.entries()]) if (m.conversationId === k) this.aiMessages.delete(mk);
+      }
+    }
+    for (const u of this.aiUsage) if (u.userId === userId) u.userId = null;
+    for (const map of this.business.values()) {
+      for (const rec of map.values()) {
+        if (rec.authorId === userId && typeof rec.authorName === 'string') rec.authorName = 'Deleted user';
+        if (rec.ownerId === userId) rec.ownerId = null;
+      }
+    }
+    // Audit log: retained (append-only), workspace link nulled for deleted
+    // workspaces (mirrors Prisma onDelete: SetNull), email scrubbed.
+    const scrub = (v: unknown): unknown => {
+      if (typeof v === 'string') return v.split(plan.originalEmail).join(plan.anonymizedEmail);
+      if (Array.isArray(v)) return v.map(scrub);
+      if (v && typeof v === 'object') {
+        return Object.fromEntries(Object.entries(v as Record<string, unknown>).map(([k, x]) => [k, scrub(x)]));
+      }
+      return v;
+    };
+    for (const a of this.audit) {
+      if (a.workspaceId && sole.has(a.workspaceId)) a.workspaceId = null;
+      a.metadata = scrub(a.metadata) as Record<string, unknown>;
+    }
+    // Tombstone: identity erased, email freed, login impossible.
+    const user = this.users.get(userId);
+    if (user) {
+      Object.assign(user, {
+        email: plan.anonymizedEmail, name: 'Deleted user', passwordHash: '',
+        emailVerifiedAt: null, failedLoginCount: 0, lockoutLevel: 0,
+        lockedUntil: null, totpSecretEnc: null, totpEnabledAt: null,
+        lastLoginAt: null, deletedAt: plan.at,
+      });
+    }
+    return {
+      deletedWorkspaces: sole.size,
+      removedMemberships: Math.max(0, removedMemberships),
+      transferredWorkspaces, revokedSessions, deletedDevices,
+    };
+  }
+
+  private purgeWorkspace(wsId: string) {
+    const drop = <T extends { workspaceId: string | null }>(map: Map<string, T>) => {
+      for (const [k, v] of [...map.entries()]) if (v.workspaceId === wsId) map.delete(k);
+    };
+    const repoIds = new Set([...this.repositories.values()].filter((r) => r.workspaceId === wsId).map((r) => r.id));
+    const monitorIds = new Set([...this.monitors.values()].filter((m) => m.workspaceId === wsId).map((m) => m.id));
+    const conversationIds = new Set([...this.aiConversations.values()].filter((c) => c.workspaceId === wsId).map((c) => c.id));
+    drop(this.projects); drop(this.tasks); drop(this.sprints); drop(this.milestones);
+    drop(this.labels); drop(this.comments); drop(this.dependencies); drop(this.notifications);
+    drop(this.integrations); drop(this.repositories); drop(this.webhookEvents);
+    drop(this.aiProviders); drop(this.codeReviews); drop(this.projectDrafts);
+    drop(this.aiDocuments); drop(this.aiChunks); drop(this.aiConversations);
+    drop(this.securityScans); drop(this.securityFindings); drop(this.monitors); drop(this.incidents);
+    drop(this.invitations);
+    for (const map of [this.branches, this.commits, this.pullRequests, this.repoIssues, this.releases, this.checkRuns] as Array<Map<string, { repositoryId: string }>>) {
+      for (const [k, v] of [...map.entries()]) if (repoIds.has(v.repositoryId)) map.delete(k);
+    }
+    this.commitTaskLinks = this.commitTaskLinks.filter((l) => l.workspaceId !== wsId);
+    this.monitorChecks = this.monitorChecks.filter((c) => !monitorIds.has(c.monitorId));
+    for (const [k, m] of [...this.aiMessages.entries()]) {
+      if (conversationIds.has(m.conversationId) || (m as { workspaceId?: string }).workspaceId === wsId) this.aiMessages.delete(k);
+    }
+    this.aiUsage = this.aiUsage.filter((u) => u.workspaceId !== wsId);
+    for (const map of this.business.values()) {
+      for (const [k, rec] of [...map.entries()]) if (rec.workspaceId === wsId) map.delete(k);
+    }
+    this.members = this.members.filter((m) => m.workspaceId !== wsId);
+    this.workspaces.delete(wsId);
   }
 }

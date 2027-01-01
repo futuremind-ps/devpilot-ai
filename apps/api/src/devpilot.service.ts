@@ -1,9 +1,9 @@
 import { HttpException, Injectable } from '@nestjs/common';
-import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { hasPermission, type AppNotification, type Label, type Milestone, type MilestoneStatus, type NotificationType, type Integration, type Project, type ProjectStatus, type PublicUser, type RepoProvider, type Repository, type Sprint, type SprintStatus, type Task, type TaskComment, type TaskDependency, type TaskPriority, type TaskStatus, type WorkspaceRole } from '@devpilot/shared';
-import { InMemoryStore, type InvitationRecord, type PushDeviceRecord, type PushPlatform, type SessionRecord, type Store, type UserRecord, type WebhookEventRecord } from './store';
+import { InMemoryStore, type AuthTokenPurpose, type InvitationRecord, type OAuthProviderName, type PushDeviceRecord, type PushPlatform, type SessionRecord, type Store, type UserRecord, type WebhookEventRecord } from './store';
 import { clientFor, GitHubClient, GitLabClient, SourceControlError } from './source-control-client';
-import { PrismaStore } from './prisma-store';
+import { PrismaStore, enterTenantContext, getTenantContext, runWithSystemContext, runWithTenantContext } from './prisma-store';
 import { AiService } from './ai-service';
 import { SecurityService } from './security-service';
 import { BusinessService } from './business-service';
@@ -11,7 +11,33 @@ import { CollabService } from './collab-service';
 import { emitAutomationEvent } from './automation-engine';
 import { PlatformService } from './platform-service';
 import { logJson } from './hardening';
-import { hashOpaqueToken, hashPassword, newOpaqueToken, signToken, verifyPassword, verifyToken } from './security';
+import { EmailService, InMemoryDeliveryLogStore, type EmailLocale, type EmailTemplateData, type EmailTemplateKind } from './email';
+import { GithubAppClient, GithubAppError, GithubAppNotConfiguredError } from './github-app';
+import { ExpoPushSender } from './push-sender';
+import { testProviderConnection } from './ai-routing';
+import { decryptApiKey } from './ai-core';
+import { parseDocument, detectFormat, RagParseError } from './rag';
+import {
+  authEncryptionConfigured, decryptSecret, encryptSecret, hashOpaqueToken, hashPassword,
+  hashRecoveryCode, newOpaqueToken, newRecoveryCodes, newTotpSecret, otpauthUri,
+  parseCookies, serializeCookie, signPurposeToken, signToken, timingSafeStringEqual,
+  verifyPassword, verifyPurposeToken, verifyToken, verifyTotp,
+} from './security';
+
+/** Phase 9: per-request auth context built by the controller from headers.
+ *  `client: 'web'` (x-devpilot-client header) selects HttpOnly-cookie refresh
+ *  transport + CSRF double-submit; anything else (mobile/API) keeps the
+ *  Bearer + refresh-token-in-body transport. */
+export interface AuthContext {
+  ipAddress?: string | null;
+  userAgent?: string | null;
+  client?: string | null;
+  cookieHeader?: string;
+  csrfHeader?: string;
+}
+/** Service result for token-issuing endpoints: JSON body + Set-Cookie values
+ *  for the controller to emit (empty for Bearer/mobile transport). */
+export interface AuthHttpResult { body: Record<string, unknown>; cookies: string[] }
 
 export function fail(status: number, code: string, message: string): never {
   throw new HttpException({ error: { code, message } }, status);
@@ -28,7 +54,11 @@ const oneOf = <T extends string>(v: unknown, allowed: readonly T[], fallback: T,
   if (typeof v === 'string' && (allowed as readonly string[]).includes(v)) return v as T;
   return fail(400, 'validation', `${field} must be one of: ${allowed.join(', ')}`);
 };
-const publicUser = (u: UserRecord): PublicUser => ({ id: u.id, email: u.email, name: u.name, createdAt: u.createdAt });
+const publicUser = (u: UserRecord): PublicUser & { emailVerified: boolean; emailVerifiedAt: string | null; mfaEnabled: boolean } => ({
+  id: u.id, email: u.email, name: u.name, createdAt: u.createdAt,
+  emailVerified: Boolean(u.emailVerifiedAt), emailVerifiedAt: u.emailVerifiedAt ?? null,
+  mfaEnabled: Boolean(u.totpEnabledAt),
+});
 const optId = (v: unknown): string | null | undefined => (v === undefined ? undefined : typeof v === 'string' && v ? v : null);
 const optDate = (v: unknown, field: string): string | null | undefined => {
   if (v === undefined) return undefined;
@@ -72,6 +102,10 @@ export class DevPilotService {
     (workspaceId, actorId, action, entityType, entityId, metadata) => this.audit(workspaceId, actorId, action, entityType, entityId, metadata),
   );
   private authAttempts = new Map<string, { count: number; resetAt: number }>();
+  /** Phase 9 merge: email facade rebuilt when provider env changes (ops/tests);
+   *  the delivery-log store survives rebuilds. Log is metadata-only. */
+  private emailCache: { signature: string; service: EmailService } | null = null;
+  private readonly emailDeliveryLog = new InMemoryDeliveryLogStore();
   /** Phase 8 platform / Super Admin (allowlist, feature flags, maintenance). */
   readonly platform: PlatformService = new PlatformService(
     this.store,
@@ -89,7 +123,7 @@ export class DevPilotService {
    * so explicitly instead of pretending to be production-ready.
    */
   async ready(): Promise<{ ready: boolean; body: Record<string, unknown> }> {
-    const maintenance = await this.platform.maintenanceState();
+    const maintenance = await runWithSystemContext(() => this.platform.maintenanceState());
     if (this.store.kind === 'in-memory-dev') {
       return {
         ready: true,
@@ -144,7 +178,11 @@ export class DevPilotService {
     if (rec.count > 30) fail(429, 'rate_limited', 'Too many auth attempts, try again later');
   }
 
-  async register(body: Record<string, unknown>) {
+  /** Pre-auth: lookups by email/token hash have no tenant yet -> system lane (RLS bypass), see docs/phase9-rls.md. */
+  async register(body: Record<string, unknown>, ctx: AuthContext = {}): Promise<AuthHttpResult> {
+    return runWithSystemContext(() => this.registerInner(body, ctx));
+  }
+  private async registerInner(body: Record<string, unknown>, ctx: AuthContext = {}): Promise<AuthHttpResult> {
     const emailRaw = body?.email;
     if (!isEmail(emailRaw)) fail(400, 'validation', 'valid email is required');
     const email = (emailRaw as string).toLowerCase();
@@ -153,27 +191,92 @@ export class DevPilotService {
     const password = body?.password;
     if (typeof password !== 'string' || password.length < 10) fail(400, 'validation', 'password must be at least 10 characters');
     if (await this.store.findUserByEmail(email)) fail(409, 'email_taken', 'email already registered');
-    const user: UserRecord = { id: randomUUID(), email, name, passwordHash: await hashPassword(password), createdAt: now() };
+    const user: UserRecord = {
+      id: randomUUID(), email, name, passwordHash: await hashPassword(password), createdAt: now(),
+      emailVerifiedAt: null, failedLoginCount: 0, lockoutLevel: 0, lockedUntil: null,
+      totpSecretEnc: null, totpEnabledAt: null, lastLoginAt: now(),
+    };
     await this.store.createUser(user);
-    return this.issueTokens(user);
+    await this.recordLogin(user, email, true, 'register', ctx, false);
+    const locale = this.emailLocale(body?.locale);
+    const verification = await this.issueAuthToken(user, 'email_verification', locale);
+    const issued = await this.issueTokens(user, randomUUID(), ctx);
+    const result = this.shapeAuth(user, issued, ctx);
+    result.body.emailVerification = verification;
+    // Welcome mail only when a provider is actually configured; without one
+    // the response shape is unchanged (nothing claims a send).
+    if (this.email().configured) {
+      result.body.welcomeEmail = await this.sendTemplatedEmail('welcome', locale, email, {
+        name, actionUrl: `${this.webBaseUrl()}/dashboard`,
+      }, user.id, 'welcome');
+    }
+    return result;
   }
 
-  async login(body: Record<string, unknown>) {
+  async login(body: Record<string, unknown>, ctx: AuthContext = {}): Promise<AuthHttpResult> {
+    return runWithSystemContext(() => this.loginInner(body, ctx));
+  }
+  private async loginInner(body: Record<string, unknown>, ctx: AuthContext = {}): Promise<AuthHttpResult> {
     const emailRaw = body?.email;
     if (!isEmail(emailRaw) || typeof body?.password !== 'string') fail(400, 'validation', 'email and password are required');
     const email = (emailRaw as string).toLowerCase();
     this.rateLimit(`login:${email}`);
     const user = await this.store.findUserByEmail(email);
+    // Account lockout (Phase 9): progressive temporary lock after consecutive
+    // failures. Checked before password verification; the lock state itself
+    // is only revealed to a caller who already knows the account exists is
+    // NOT assumed — locked response is identical shape for any email that
+    // reaches this branch, and unknown emails never lock.
+    if (user?.lockedUntil && new Date(user.lockedUntil).getTime() > Date.now()) {
+      await this.recordLogin(user, email, false, 'account_locked', ctx, false);
+      const retryAfterSeconds = Math.ceil((new Date(user.lockedUntil).getTime() - Date.now()) / 1000);
+      // Error envelope is {code,message} only, so retry timing rides in the message.
+      fail(429, 'account_locked', `account temporarily locked after repeated failed logins; retry in ${retryAfterSeconds}s`);
+    }
     // Same error for unknown email and wrong password (no account enumeration).
-    if (!user || !(await verifyPassword(body.password as string, user.passwordHash))) fail(401, 'invalid_credentials', 'invalid email or password');
-    return this.issueTokens(user!);
+    const passwordOk = user ? await verifyPassword(body.password as string, user.passwordHash) : false;
+    if (!user || !passwordOk) {
+      if (user) await this.registerFailedLogin(user, email, ctx);
+      else await this.recordLogin(null, email, false, 'invalid_credentials', ctx, false);
+      fail(401, 'invalid_credentials', 'invalid email or password');
+    }
+    // Password correct: clear failure counters (lockout level resets too).
+    if ((user!.failedLoginCount ?? 0) > 0 || (user!.lockoutLevel ?? 0) > 0 || user!.lockedUntil) {
+      user!.failedLoginCount = 0; user!.lockoutLevel = 0; user!.lockedUntil = null;
+      await this.store.updateUser(user!);
+    }
+    // TOTP second step (Phase 9): either inline code or mfaToken challenge.
+    if (user!.totpEnabledAt) {
+      const inlineCode = typeof body?.totpCode === 'string' ? body.totpCode : typeof body?.mfaCode === 'string' ? body.mfaCode : '';
+      if (!inlineCode) {
+        return {
+          body: {
+            mfaRequired: true, methods: ['totp', 'recovery_code'],
+            mfaToken: signPurposeToken(user!.id, 'mfa_login', 5 * 60),
+            expiresInSeconds: 300,
+          },
+          cookies: [],
+        };
+      }
+      if (!(await this.verifyMfaCode(user!, inlineCode))) {
+        await this.registerFailedLogin(user!, email, ctx, 'mfa_failed');
+        fail(401, 'invalid_mfa_code', 'invalid MFA code');
+      }
+    }
+    return this.completeLogin(user!, email, 'password', ctx);
   }
 
   async requireUser(authHeader: string | undefined): Promise<UserRecord> {
     const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : '';
     const payload = token ? verifyToken(token) : null;
-    const user = payload ? await this.store.findUserById(payload.sub) : undefined;
-    if (!user) fail(401, 'unauthorized', 'valid Bearer token required');
+    // RLS: User is self-only, so bind { userId } from the verified token for
+    // the lookup, then for the rest of the request (personal tables).
+    // requirePermission rebinds to { workspaceId, userId } after its check.
+    const user = payload
+      ? await runWithTenantContext({ userId: payload.sub }, () => this.store.findUserById(payload.sub))
+      : undefined;
+    if (!user || user!.deletedAt) fail(401, 'unauthorized', 'valid Bearer token required');
+    enterTenantContext({ userId: user!.id });
     return user!;
   }
 
@@ -184,18 +287,40 @@ export class DevPilotService {
    * tenant's workspace is not leaked); members without the permission get 403.
    */
   private async requirePermission(userId: string, workspaceId: string, permission: string): Promise<WorkspaceRole> {
-    const workspace = await this.store.findWorkspace(workspaceId);
-    const member = workspace ? await this.store.findMember(workspaceId, userId) : undefined;
+    // Membership check itself runs under a user-only context (Workspace is
+    // readable by members, WorkspaceMember own rows are readable), so a
+    // non-member probe is denied by RLS as well as by this check.
+    const { workspace, member } = await runWithTenantContext({ userId }, async () => {
+      const ws = await this.store.findWorkspace(workspaceId);
+      const mem = ws ? await this.store.findMember(workspaceId, userId) : undefined;
+      return { workspace: ws, member: mem };
+    });
     if (!workspace || !member) fail(404, 'not_found', 'workspace not found');
     if (!hasPermission(member!.role, permission)) fail(403, 'forbidden', `role ${member!.role} lacks ${permission}`);
+    // Phase 9 RLS binding: from here on, every store operation in this
+    // request — by-id find/update/delete included, and the ai/business/
+    // collab/security sub-services that share this gate — runs with
+    // app.workspace_id/app.user_id bound, so PostgreSQL policies enforce
+    // the same tenant boundary as the checks above. On the in-memory
+    // store this is a no-op (context is only read by PrismaStore).
+    enterTenantContext({ workspaceId, userId });
     return member!.role;
+  }
+
+  /** Initial by-id lookup to discover an entity's workspace, before the
+   *  membership check can bind a tenant context. Trusted system lane; the
+   *  caller must immediately gate on the discovered workspaceId (404 for
+   *  non-members) before exposing anything. */
+  private async byId<T>(fn: () => Promise<T>): Promise<T> {
+    return runWithSystemContext(fn);
   }
 
   async createWorkspace(user: UserRecord, body: Record<string, unknown>) {
     const name = str(body?.name, 'name', 120);
     const slugBase = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'workspace';
     const workspace = { id: randomUUID(), name, slug: `${slugBase}-${randomUUID().slice(0, 6)}`, ownerId: user.id, createdAt: now() };
-    await this.store.createWorkspace(workspace, { workspaceId: workspace.id, userId: user.id, role: 'owner', createdAt: now() });
+    await runWithTenantContext({ workspaceId: workspace.id, userId: user.id }, () =>
+      this.store.createWorkspace(workspace, { workspaceId: workspace.id, userId: user.id, role: 'owner', createdAt: now() }));
     await this.audit(workspace.id, user.id, 'workspace.create', 'workspace', workspace.id, { name: workspace.name });
     return { workspace: { ...workspace, role: 'owner' as WorkspaceRole } };
   }
@@ -208,7 +333,7 @@ export class DevPilotService {
     const role = await this.requirePermission(user.id, id, 'workspace:read');
     const workspace = (await this.store.findWorkspace(id))!;
     const members = await Promise.all((await this.store.listMembers(id)).map(async (m) => {
-      const u = await this.store.findUserById(m.userId);
+      const u = await runWithSystemContext(() => this.store.findUserById(m.userId));
       return { userId: m.userId, email: u?.email ?? '', name: u?.name ?? '', role: m.role };
     }));
     return { workspace: { ...workspace, role }, members };
@@ -219,7 +344,7 @@ export class DevPilotService {
     if (!isEmail(body?.email)) fail(400, 'validation', 'valid email is required');
     const role = oneOf<WorkspaceRole>(body?.role, ['owner', 'admin', 'member', 'viewer', 'client'], 'member', 'role');
     if (role === 'owner' && actorRole !== 'owner') fail(403, 'forbidden', 'only the owner can grant owner role');
-    const target = await this.store.findUserByEmail((body.email as string).toLowerCase());
+    const target = await runWithSystemContext(() => this.store.findUserByEmail((body.email as string).toLowerCase()));
     if (!target) fail(404, 'user_not_found', 'no registered user with that email (use POST /workspaces/:id/invitations to invite)');
     if (!(await this.store.findMember(workspaceId, target!.id))) {
       await this.business.assertEntitlement(workspaceId, 'members', (await this.store.listMembers(workspaceId)).length);
@@ -251,7 +376,7 @@ export class DevPilotService {
   }
 
   private async projectFor(user: UserRecord, id: string, permission: string): Promise<Project> {
-    const project = await this.store.findProject(id);
+    const project = await this.byId(() => this.store.findProject(id));
     if (!project) fail(404, 'not_found', 'project not found');
     // Cross-tenant ID tampering lands here: non-member => 404, no data leaked.
     await this.requirePermission(user.id, project!.workspaceId, permission);
@@ -364,7 +489,7 @@ export class DevPilotService {
   }
 
   private async taskFor(user: UserRecord, id: string, permission: string): Promise<Task> {
-    const task = await this.store.findTask(id);
+    const task = await this.byId(() => this.store.findTask(id));
     if (!task) fail(404, 'not_found', 'task not found');
     await this.requirePermission(user.id, task!.workspaceId, permission);
     return task!;
@@ -458,7 +583,7 @@ export class DevPilotService {
     return { sprints: sprints.map((sp) => ({ ...sp, taskCount: tasks.filter((t) => t.sprintId === sp.id).length, doneCount: tasks.filter((t) => t.sprintId === sp.id && t.status === 'done').length })) };
   }
   private async sprintFor(user: UserRecord, id: string, permission: string): Promise<Sprint> {
-    const sprint = await this.store.findSprint(id);
+    const sprint = await this.byId(() => this.store.findSprint(id));
     if (!sprint) fail(404, 'not_found', 'sprint not found');
     await this.requirePermission(user.id, sprint!.workspaceId, permission);
     return sprint!;
@@ -504,7 +629,7 @@ export class DevPilotService {
     return { milestones: await this.store.listMilestones(project.id) };
   }
   private async milestoneFor(user: UserRecord, id: string, permission: string): Promise<Milestone> {
-    const milestone = await this.store.findMilestone(id);
+    const milestone = await this.byId(() => this.store.findMilestone(id));
     if (!milestone) fail(404, 'not_found', 'milestone not found');
     await this.requirePermission(user.id, milestone!.workspaceId, permission);
     return milestone!;
@@ -545,7 +670,7 @@ export class DevPilotService {
     return { labels: await this.store.listLabels(workspaceId) };
   }
   private async labelFor(user: UserRecord, id: string, permission: string): Promise<Label> {
-    const label = await this.store.findLabel(id);
+    const label = await this.byId(() => this.store.findLabel(id));
     if (!label) fail(404, 'not_found', 'label not found');
     await this.requirePermission(user.id, label!.workspaceId, permission);
     return label!;
@@ -583,7 +708,7 @@ export class DevPilotService {
     return { comments: await this.store.listComments(task.id) };
   }
   async deleteComment(user: UserRecord, commentId: string) {
-    const comment = await this.store.findComment(commentId);
+    const comment = await this.byId(() => this.store.findComment(commentId));
     if (!comment) fail(404, 'not_found', 'comment not found');
     const role = await this.requirePermission(user.id, comment!.workspaceId, 'task:read');
     if (comment!.authorId !== user.id && role !== 'owner' && role !== 'admin') {
@@ -642,7 +767,7 @@ export class DevPilotService {
     return { notifications, unreadCount: all.filter((n) => !n.readAt).length };
   }
   async markNotificationRead(user: UserRecord, id: string) {
-    const ok = await this.store.markNotificationRead(id, user.id, now());
+    const ok = await runWithSystemContext(() => this.store.markNotificationRead(id, user.id, now()));
     if (!ok) fail(404, 'not_found', 'notification not found');
     return { read: true, id };
   }
@@ -676,10 +801,10 @@ export class DevPilotService {
       deviceName = (body.deviceName as string).trim() || null;
     }
     const at = now();
-    const device = await this.store.upsertPushDevice({
+    const device = await runWithSystemContext(() => this.store.upsertPushDevice({
       id: randomUUID(), userId: user.id, token: token as string, platform,
       deviceName, lastSeenAt: at, createdAt: at, updatedAt: at,
-    });
+    }));
     // Audit without the raw token (it is a credential-like identifier).
     await this.audit(null, user.id, 'device.register', 'push_device', device.id, { platform });
     return { device: this.publicPushDevice(device) };
@@ -734,24 +859,764 @@ export class DevPilotService {
   }
 
   private async audit(workspaceId: string | null, actorId: string | null, action: string, entityType: string, entityId: string | null, metadata: Record<string, unknown> = {}) {
-    await this.store.createAudit({ id: randomUUID(), workspaceId, actorId, action, entityType, entityId, metadata, createdAt: now() });
+    const row = { id: randomUUID(), workspaceId, actorId, action, entityType, entityId, metadata, createdAt: now() };
+    // AuditLog RLS: workspace rows need that tenant bound, platform rows
+    // (workspaceId null) are bypass-only. Already-system callers stay system.
+    const ctx = getTenantContext();
+    if (ctx?.bypass) return this.store.createAudit(row);
+    if (workspaceId) {
+      return runWithTenantContext({ workspaceId, userId: actorId ?? ctx?.userId }, () => this.store.createAudit(row));
+    }
+    return runWithSystemContext(() => this.store.createAudit(row));
+  }
+
+  // ---------------------------------------------------------- Phase 9 auth
+  /** Email facade from env (Phase 9 merge). Rebuilt when provider env
+   *  changes so ops/tests can reconfigure without a restart; the delivery
+   *  log store is shared across rebuilds. Unconfigured stays explicit. */
+  private email(): EmailService {
+    const keys = ['EMAIL_PROVIDER', 'EMAIL_FROM', 'EMAIL_FROM_NAME', 'RESEND_API_KEY', 'SENDGRID_API_KEY',
+      'RESEND_BASE_URL', 'SENDGRID_BASE_URL', 'AWS_SES_REGION', 'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY',
+      'AWS_SESSION_TOKEN', 'AWS_SES_BASE_URL', 'SMTP_HOST', 'SMTP_PORT', 'SMTP_SECURITY', 'SMTP_USER', 'SMTP_PASS', 'NODE_ENV'];
+    const signature = keys.map((k) => process.env[k] ?? '').join('\u0000');
+    if (!this.emailCache || this.emailCache.signature !== signature) {
+      this.emailCache = {
+        signature,
+        service: EmailService.fromEnv(process.env, { queue: { store: this.emailDeliveryLog } }),
+      };
+    }
+    return this.emailCache.service;
+  }
+  /** True when the operator attempted email config (any provider env set),
+   *  even if incomplete — then tokens are withheld and the gap is named,
+   *  instead of silently falling back to returning raw tokens. */
+  private emailConfigAttempted(): boolean {
+    return Boolean(process.env.EMAIL_PROVIDER || process.env.SMTP_HOST
+      || process.env.RESEND_API_KEY || process.env.SENDGRID_API_KEY);
+  }
+  private emailLocale(v: unknown): EmailLocale {
+    if (v === 'en' || v === 'ar') return v;
+    return process.env.EMAIL_LOCALE === 'en' ? 'en' : 'ar';
+  }
+  private webBaseUrl(): string {
+    return (process.env.WEB_URL || process.env.APP_WEB_URL || process.env.OAUTH_REDIRECT_BASE
+      || 'http://localhost:3000').replace(/\/$/, '');
+  }
+
+  /**
+   * Send one templated email through the configured provider and record it
+   * in the delivery log (queue log, metadata only) + AuthDeliveryLog.
+   * Awaits the queue drain so the caller learns the real outcome
+   * ('sent' | 'failed'); retryable provider errors retry with backoff
+   * inside the queue. Never throws for provider failures.
+   */
+  private async sendTemplatedEmail(
+    kind: EmailTemplateKind, locale: EmailLocale, toEmail: string,
+    data: EmailTemplateData, userId: string | null, purpose: string,
+  ): Promise<{ delivery: 'sent' | 'failed'; provider: string; messageId: string | null; error?: string }> {
+    const email = this.email();
+    const record = email.enqueueTemplate(kind, locale, { email: toEmail }, data, {
+      idempotencyKey: `${kind}:${randomUUID()}`,
+    });
+    await email.queue.process();
+    const final = this.emailDeliveryLog.get(record.id) ?? record;
+    const delivery = final.status === 'sent' ? 'sent' as const : 'failed' as const;
+    await this.store.createAuthDelivery({
+      id: randomUUID(), userId,
+      // DB column is a plain String; the TS union only names auth purposes.
+      purpose: purpose as AuthTokenPurpose,
+      channel: `email:${email.provider.name}`,
+      status: delivery === 'sent' ? 'sent' : `failed:${final.status}`,
+      createdAt: now(),
+    });
+    if (delivery === 'failed') {
+      logJson('error', { msg: 'email_delivery_failed', kind, provider: email.provider.name, error: final.lastError });
+    }
+    return {
+      delivery, provider: email.provider.name, messageId: final.messageId,
+      ...(delivery === 'failed' ? { error: (final.lastError ?? 'delivery failed').slice(0, 200) } : {}),
+    };
+  }
+
+  /**
+   * Issue a one-time auth token (hash stored, previous outstanding tokens of
+   * the same purpose invalidated) and deliver it:
+   * - provider configured -> actually emailed (verification/reset template
+   *   with action link); raw token is NOT returned. On send failure the
+   *   verification token is returned once to its authenticated owner so the
+   *   account is not stuck; a reset token is never returned to the
+   *   unauthenticated requester.
+   * - provider env attempted but incomplete -> 'email_not_configured' with
+   *   the missing env names; token withheld (operator must fix config).
+   * - no provider env at all -> previous explicit behaviour: raw token
+   *   returned once with 'returned_once_no_email_provider'.
+   */
+  private async issueAuthToken(user: UserRecord, purpose: AuthTokenPurpose, locale: EmailLocale = this.emailLocale(undefined)) {
+    const ttlMs = purpose === 'email_verification' ? 24 * 3600_000 : 3600_000;
+    await this.store.invalidateAuthTokens(user.id, purpose, now());
+    const token = newOpaqueToken();
+    const expiresAt = new Date(Date.now() + ttlMs).toISOString();
+    await this.store.createAuthToken({
+      id: randomUUID(), userId: user.id, purpose, tokenHash: hashOpaqueToken(token),
+      expiresAt, usedAt: null, createdAt: now(),
+    });
+    const required = purpose === 'email_verification' ? !user.emailVerifiedAt : undefined;
+    const email = this.email();
+    if (email.configured) {
+      const isVerify = purpose === 'email_verification';
+      const sent = await this.sendTemplatedEmail(
+        isVerify ? 'verification' : 'reset', locale, user.email,
+        {
+          name: user.name, code: token,
+          actionUrl: `${this.webBaseUrl()}${isVerify ? '/verify-email' : '/reset-password'}?token=${encodeURIComponent(token)}`,
+          expiresIn: isVerify ? (locale === 'ar' ? '24 ساعة' : '24 hours') : (locale === 'ar' ? 'ساعة واحدة' : '1 hour'),
+        },
+        user.id, purpose,
+      );
+      return {
+        required, delivery: sent.delivery, provider: sent.provider, expiresAt,
+        ...(sent.delivery === 'failed' && isVerify ? { token, error: sent.error } : {}),
+        ...(sent.delivery === 'failed' && !isVerify ? { error: sent.error } : {}),
+      };
+    }
+    if (this.emailConfigAttempted()) {
+      await this.store.createAuthDelivery({
+        id: randomUUID(), userId: user.id, purpose,
+        channel: 'email_provider', status: 'email_not_configured', createdAt: now(),
+      });
+      return { required, delivery: 'email_not_configured', missing: email.missing, expiresAt };
+    }
+    await this.store.createAuthDelivery({
+      id: randomUUID(), userId: user.id, purpose,
+      channel: 'returned_once', status: 'returned_once_no_email_provider', createdAt: now(),
+    });
+    return { required, delivery: 'returned_once_no_email_provider', token, expiresAt };
+  }
+
+  async requestEmailVerification(user: UserRecord, body: Record<string, unknown> = {}) {
+    if (user.emailVerifiedAt) return { alreadyVerified: true, emailVerifiedAt: user.emailVerifiedAt };
+    this.rateLimit(`verify:${user.id}`);
+    const issued = await this.issueAuthToken(user, 'email_verification', this.emailLocale(body?.locale));
+    await this.audit(null, user.id, 'auth.email_verification_requested', 'user', user.id, { delivery: issued.delivery });
+    return { alreadyVerified: false, ...issued };
+  }
+
+  async confirmEmailVerification(body: Record<string, unknown>) {
+    return runWithSystemContext(() => this.confirmEmailVerificationInner(body));
+  }
+  private async confirmEmailVerificationInner(body: Record<string, unknown>) {
+    const raw = typeof body?.token === 'string' ? body.token : '';
+    if (!raw) fail(400, 'validation', 'token is required');
+    const record = await this.store.findAuthTokenByHash(hashOpaqueToken(raw));
+    if (!record || record.purpose !== 'email_verification' || record.usedAt) {
+      fail(400, 'invalid_token', 'verification token is invalid or already used');
+    }
+    if (new Date(record!.expiresAt).getTime() < Date.now()) fail(410, 'token_expired', 'verification token has expired');
+    const user = await this.store.findUserById(record!.userId);
+    if (!user) fail(400, 'invalid_token', 'verification token is invalid or already used');
+    await this.store.updateAuthToken({ ...record!, usedAt: now() });
+    if (!user!.emailVerifiedAt) {
+      user!.emailVerifiedAt = now();
+      await this.store.updateUser(user!);
+    }
+    await this.audit(null, user!.id, 'auth.email_verified', 'user', user!.id, {});
+    return { verified: true, emailVerifiedAt: user!.emailVerifiedAt };
+  }
+
+  /**
+   * Password-reset request with a uniform response whether or not the
+   * account exists (no enumeration). With a provider configured the reset
+   * link is actually emailed and no token is returned. Without any provider
+   * env and outside production, a `resetToken` field is included for BOTH
+   * cases — the real token for an existing account, an indistinguishable
+   * dummy otherwise — so local/dev flows can complete without leaking
+   * existence.
+   */
+  async requestPasswordReset(body: Record<string, unknown>) {
+    return runWithSystemContext(() => this.requestPasswordResetInner(body));
+  }
+  private async requestPasswordResetInner(body: Record<string, unknown>) {
+    const emailRaw = body?.email;
+    if (!isEmail(emailRaw)) fail(400, 'validation', 'valid email is required');
+    const email = (emailRaw as string).toLowerCase();
+    this.rateLimit(`reset:${email}`);
+    const user = await this.store.findUserByEmail(email);
+    const configured = this.email().configured;
+    const attempted = this.emailConfigAttempted();
+    let resetToken: string | undefined;
+    if (user) {
+      const issued = await this.issueAuthToken(user, 'password_reset', this.emailLocale(body?.locale));
+      resetToken = 'token' in issued ? issued.token : undefined;
+      await this.audit(null, user.id, 'auth.password_reset_requested', 'user', user.id, { delivery: issued.delivery });
+    } else {
+      await this.store.createAuthDelivery({
+        id: randomUUID(), userId: null, purpose: 'password_reset',
+        channel: configured || attempted ? 'email_provider' : 'returned_once',
+        status: configured ? 'sent' : attempted ? 'email_not_configured' : 'returned_once_no_email_provider',
+        createdAt: now(),
+      });
+      resetToken = newOpaqueToken(); // dummy, never stored; shape parity only
+    }
+    // Uniform delivery label for known/unknown accounts (anti-enumeration);
+    // the truthful per-send outcome lives in the delivery log. The message
+    // is conditional ("if an account exists...") for the same reason.
+    const exposeToken = !configured && !attempted && process.env.NODE_ENV !== 'production';
+    return {
+      ok: true,
+      message: 'If an account exists for that email, password reset instructions have been prepared.',
+      delivery: configured ? 'sent' : attempted ? 'email_not_configured' : 'returned_once_no_email_provider',
+      ...(exposeToken ? { resetToken } : {}),
+    };
+  }
+
+  async confirmPasswordReset(body: Record<string, unknown>, ctx: AuthContext = {}) {
+    return runWithSystemContext(() => this.confirmPasswordResetInner(body, ctx));
+  }
+  private async confirmPasswordResetInner(body: Record<string, unknown>, ctx: AuthContext = {}) {
+    const raw = typeof body?.token === 'string' ? body.token : '';
+    const newPassword = body?.newPassword ?? body?.password;
+    if (!raw) fail(400, 'validation', 'token is required');
+    if (typeof newPassword !== 'string' || newPassword.length < 10) {
+      fail(400, 'validation', 'newPassword must be at least 10 characters');
+    }
+    const record = await this.store.findAuthTokenByHash(hashOpaqueToken(raw));
+    if (!record || record.purpose !== 'password_reset' || record.usedAt) {
+      fail(400, 'invalid_token', 'reset token is invalid or already used');
+    }
+    if (new Date(record!.expiresAt).getTime() < Date.now()) fail(410, 'token_expired', 'reset token has expired');
+    const user = await this.store.findUserById(record!.userId);
+    if (!user) fail(400, 'invalid_token', 'reset token is invalid or already used');
+    await this.store.updateAuthToken({ ...record!, usedAt: now() });
+    user!.passwordHash = await hashPassword(newPassword as string);
+    user!.failedLoginCount = 0; user!.lockoutLevel = 0; user!.lockedUntil = null;
+    await this.store.updateUser(user!);
+    // Every existing session dies with the password change.
+    const revoked = await this.store.revokeAllSessions(user!.id, now());
+    await this.audit(null, user!.id, 'auth.password_reset', 'user', user!.id, { revokedSessions: revoked });
+    await this.recordLogin(user!, user!.email, true, 'password_reset', ctx, false);
+    return { reset: true, revokedSessions: revoked };
+  }
+
+  // --- Login history, lockout, suspicious-login detection
+  private async recordLogin(
+    user: UserRecord | null, email: string, success: boolean, reason: string,
+    ctx: AuthContext, suspicious: boolean,
+  ) {
+    await this.store.createLoginEvent({
+      id: randomUUID(), userId: user?.id ?? null, email, success, reason,
+      ipAddress: ctx.ipAddress ?? null, userAgent: ctx.userAgent ?? null,
+      suspicious, createdAt: now(),
+    });
+  }
+
+  /** Progressive lockout: threshold consecutive failures -> lock for
+   *  base * 2^level seconds (capped 1h). Env-tunable for tests/ops. */
+  private async registerFailedLogin(user: UserRecord, email: string, ctx: AuthContext, reason = 'invalid_credentials') {
+    const threshold = Math.max(1, Number(process.env.AUTH_LOCKOUT_THRESHOLD) || 5);
+    const baseSeconds = Math.max(1, Number(process.env.AUTH_LOCKOUT_BASE_SECONDS) || 60);
+    user.failedLoginCount = (user.failedLoginCount ?? 0) + 1;
+    let locked = false;
+    if (user.failedLoginCount >= threshold) {
+      const seconds = Math.min(3600, baseSeconds * 2 ** (user.lockoutLevel ?? 0));
+      user.lockedUntil = new Date(Date.now() + seconds * 1000).toISOString();
+      user.lockoutLevel = (user.lockoutLevel ?? 0) + 1;
+      user.failedLoginCount = 0;
+      locked = true;
+    }
+    await this.store.updateUser(user);
+    await this.recordLogin(user, email, false, locked ? 'account_locked' : reason, ctx, false);
+    if (locked) {
+      await this.audit(null, user.id, 'auth.account_locked', 'user', user.id, {
+        lockedUntil: user.lockedUntil, lockoutLevel: user.lockoutLevel,
+      });
+    }
+  }
+
+  /** New IP or user-agent vs previous successful logins -> suspicious:
+   *  audit + in-app security notification (first workspace, if any) +
+   *  flag on the login response/history. First-ever login is not flagged. */
+  private async completeLogin(user: UserRecord, email: string, reason: string, ctx: AuthContext): Promise<AuthHttpResult> {
+    const prior = (await this.store.listLoginEvents(user.id, 50)).filter((e) => e.success);
+    const suspicious = prior.length > 0 && (
+      (ctx.ipAddress != null && prior.every((e) => e.ipAddress !== ctx.ipAddress)) ||
+      (ctx.userAgent != null && prior.every((e) => e.userAgent !== ctx.userAgent))
+    );
+    user.lastLoginAt = now();
+    await this.store.updateUser(user);
+    await this.recordLogin(user, email, true, reason, ctx, suspicious);
+    if (suspicious) {
+      await this.audit(null, user.id, 'auth.suspicious_login', 'user', user.id, {
+        ipAddress: ctx.ipAddress ?? null, userAgent: ctx.userAgent ?? null, method: reason,
+      });
+      const workspaces = await this.store.listWorkspacesForUser(user.id);
+      if (workspaces.length > 0) {
+        await this.store.createNotification({
+          id: randomUUID(), workspaceId: workspaces[0].workspace.id, userId: user.id,
+          type: 'security_alert', title: 'New sign-in detected',
+          body: `A sign-in from a new device or network was recorded (${ctx.ipAddress ?? 'unknown IP'}). Review your login history if this was not you.`,
+          entityType: 'user', entityId: user.id, readAt: null, createdAt: now(),
+        });
+      }
+    }
+    const issued = await this.issueTokens(user, randomUUID(), ctx);
+    const result = this.shapeAuth(user, issued, ctx);
+    if (suspicious) result.body.suspiciousLogin = true;
+    return result;
+  }
+
+  async loginHistory(user: UserRecord) {
+    const events = await this.store.listLoginEvents(user.id, 50);
+    return {
+      events: events.map((e) => ({
+        id: e.id, success: e.success, reason: e.reason, ipAddress: e.ipAddress,
+        userAgent: e.userAgent, suspicious: e.suspicious, createdAt: e.createdAt,
+      })),
+    };
+  }
+
+  // --- TOTP MFA
+  async mfaStatus(user: UserRecord) {
+    const codes = await this.store.listRecoveryCodes(user.id);
+    const oauth = await this.store.listOAuthAccounts(user.id);
+    return {
+      totpEnabled: Boolean(user.totpEnabledAt), totpEnabledAt: user.totpEnabledAt ?? null,
+      recoveryCodesRemaining: codes.filter((c) => !c.usedAt).length,
+      emailVerified: Boolean(user.emailVerifiedAt), emailVerifiedAt: user.emailVerifiedAt ?? null,
+      oauthProviders: oauth.map((a) => a.provider),
+      passkeys: { implemented: false, status: 'partial' },
+    };
+  }
+
+  async setupTotp(user: UserRecord) {
+    if (user.totpEnabledAt) fail(409, 'mfa_already_enabled', 'TOTP MFA is already enabled; disable it before re-enrolling');
+    if (!authEncryptionConfigured()) fail(503, 'auth_encryption_not_configured', 'AUTH_ENCRYPTION_KEY (or AI_ENCRYPTION_KEY) is required to store MFA secrets');
+    const secret = newTotpSecret();
+    user.totpSecretEnc = encryptSecret(secret);
+    user.totpEnabledAt = null;
+    await this.store.updateUser(user);
+    await this.audit(null, user.id, 'auth.mfa_setup_started', 'user', user.id, {});
+    // Secret is shown once for enrollment; at rest it is AES-256-GCM only.
+    return { secret, otpauthUri: otpauthUri(secret, user.email), issuer: 'DevPilot AI', account: user.email, digits: 6, period: 30 };
+  }
+
+  async confirmTotp(user: UserRecord, body: Record<string, unknown>) {
+    if (user.totpEnabledAt) fail(409, 'mfa_already_enabled', 'TOTP MFA is already enabled');
+    if (!user.totpSecretEnc) fail(400, 'mfa_not_setup', 'call POST /auth/mfa/totp/setup first');
+    const code = typeof body?.code === 'string' ? body.code : '';
+    let secret: string;
+    try { secret = decryptSecret(user.totpSecretEnc!); } catch { return fail(503, 'auth_encryption_not_configured', 'MFA secret cannot be decrypted with the configured key'); }
+    if (!verifyTotp(secret!, code)) fail(401, 'invalid_mfa_code', 'invalid MFA code');
+    user.totpEnabledAt = now();
+    await this.store.updateUser(user);
+    const recoveryCodes = newRecoveryCodes(10);
+    await this.store.replaceRecoveryCodes(user.id, recoveryCodes.map((c) => ({
+      id: randomUUID(), userId: user.id, codeHash: hashRecoveryCode(c), usedAt: null, createdAt: now(),
+    })));
+    await this.audit(null, user.id, 'auth.mfa_enabled', 'user', user.id, {});
+    // Recovery codes are returned exactly once; only hashes are stored.
+    return { enabled: true, totpEnabledAt: user.totpEnabledAt, recoveryCodes };
+  }
+
+  /** TOTP code, or a single-use recovery code (consumed on success). */
+  private async verifyMfaCode(user: UserRecord, code: string): Promise<boolean> {
+    const trimmed = code.trim();
+    if (/^\d{6}$/.test(trimmed) && user.totpSecretEnc) {
+      try { return verifyTotp(decryptSecret(user.totpSecretEnc), trimmed); } catch { return false; }
+    }
+    const hash = hashRecoveryCode(trimmed);
+    const match = (await this.store.listRecoveryCodes(user.id))
+      .find((c) => !c.usedAt && timingSafeStringEqual(c.codeHash, hash));
+    if (!match) return false;
+    await this.store.updateRecoveryCode({ ...match, usedAt: now() });
+    await this.audit(null, user.id, 'auth.mfa_recovery_code_used', 'user', user.id, {});
+    return true;
+  }
+
+  async verifyMfaLogin(body: Record<string, unknown>, ctx: AuthContext = {}): Promise<AuthHttpResult> {
+    return runWithSystemContext(() => this.verifyMfaLoginInner(body, ctx));
+  }
+  private async verifyMfaLoginInner(body: Record<string, unknown>, ctx: AuthContext = {}): Promise<AuthHttpResult> {
+    const mfaToken = typeof body?.mfaToken === 'string' ? body.mfaToken : '';
+    const code = typeof body?.code === 'string' ? body.code : typeof body?.totpCode === 'string' ? body.totpCode : '';
+    const payload = mfaToken ? verifyPurposeToken(mfaToken, 'mfa_login') : null;
+    if (!payload) fail(401, 'invalid_mfa_token', 'MFA challenge is invalid or expired; log in again');
+    const user = await this.store.findUserById(payload!.sub);
+    if (!user || !user.totpEnabledAt) fail(401, 'invalid_mfa_token', 'MFA challenge is invalid or expired; log in again');
+    this.rateLimit(`mfa:${user!.id}`);
+    if (!code || !(await this.verifyMfaCode(user!, code))) {
+      await this.registerFailedLogin(user!, user!.email, ctx, 'mfa_failed');
+      fail(401, 'invalid_mfa_code', 'invalid MFA code');
+    }
+    return this.completeLogin(user!, user!.email, 'password+mfa', ctx);
+  }
+
+  async disableTotp(user: UserRecord, body: Record<string, unknown>) {
+    if (!user.totpEnabledAt) fail(400, 'mfa_not_enabled', 'TOTP MFA is not enabled');
+    const password = typeof body?.password === 'string' ? body.password : '';
+    const code = typeof body?.code === 'string' ? body.code : '';
+    if (!password || !(await verifyPassword(password, user.passwordHash))) {
+      fail(401, 'invalid_credentials', 'password confirmation is required to disable MFA');
+    }
+    if (!code || !(await this.verifyMfaCode(user, code))) fail(401, 'invalid_mfa_code', 'a valid MFA code is required to disable MFA');
+    user.totpSecretEnc = null; user.totpEnabledAt = null;
+    await this.store.updateUser(user);
+    await this.store.replaceRecoveryCodes(user.id, []);
+    await this.audit(null, user.id, 'auth.mfa_disabled', 'user', user.id, {});
+    return { enabled: false };
+  }
+
+  // --- Session / device management
+  async listSessions(user: UserRecord, currentSessionId?: string) {
+    const sessions = await this.store.listSessions(user.id);
+    const current = currentSessionId ? sessions.find((s) => s.id === currentSessionId && s.userId === user.id) : undefined;
+    const active = sessions.filter((s) => !s.revokedAt && !s.rotatedAt && new Date(s.expiresAt).getTime() > Date.now());
+    return {
+      sessions: active.map((s) => ({
+        id: s.id, userAgent: s.userAgent ?? null, ipAddress: s.ipAddress ?? null,
+        createdAt: s.createdAt, lastUsedAt: s.lastUsedAt ?? null, expiresAt: s.expiresAt,
+        current: Boolean(current && s.familyId === current.familyId),
+      })),
+    };
+  }
+
+  async revokeSession(user: UserRecord, sessionId: string) {
+    const session = await this.store.findSessionById(sessionId);
+    if (!session || session.userId !== user.id) fail(404, 'not_found', 'session not found');
+    const revoked = await this.store.revokeSessionFamily(session!.familyId, now());
+    await this.audit(null, user.id, 'auth.session_revoked', 'session', sessionId, { revoked });
+    return { revoked: true, id: sessionId };
+  }
+
+  async revokeOtherSessions(user: UserRecord, body: Record<string, unknown>, currentSessionId?: string) {
+    const id = typeof body?.currentSessionId === 'string' ? body.currentSessionId : currentSessionId;
+    if (!id) fail(400, 'validation', 'currentSessionId is required (or x-devpilot-session header)');
+    const current = await this.store.findSessionById(id!);
+    if (!current || current.userId !== user.id) fail(404, 'not_found', 'session not found');
+    const revoked = await this.store.revokeOtherSessions(user.id, current!.familyId, now());
+    await this.audit(null, user.id, 'auth.other_sessions_revoked', 'user', user.id, { revoked });
+    return { revokedSessions: revoked };
+  }
+
+  // --- OAuth (Google / GitHub / Microsoft), env-configured, PKCE + state
+  private oauthConfig(provider: string) {
+    const name = provider.toLowerCase() as OAuthProviderName;
+    if (!['google', 'github', 'microsoft'].includes(name)) fail(404, 'not_found', 'unknown OAuth provider');
+    const P = name.toUpperCase();
+    const tenant = process.env.OAUTH_MICROSOFT_TENANT || 'common';
+    const defaults: Record<OAuthProviderName, { authorize: string; token: string; userinfo: string; emails?: string; scope: string }> = {
+      google: {
+        authorize: 'https://accounts.google.com/o/oauth2/v2/auth',
+        token: 'https://oauth2.googleapis.com/token',
+        userinfo: 'https://openidconnect.googleapis.com/v1/userinfo',
+        scope: 'openid email profile',
+      },
+      github: {
+        authorize: 'https://github.com/login/oauth/authorize',
+        token: 'https://github.com/login/oauth/access_token',
+        userinfo: 'https://api.github.com/user',
+        emails: 'https://api.github.com/user/emails',
+        scope: 'read:user user:email',
+      },
+      microsoft: {
+        authorize: `https://login.microsoftonline.com/${tenant}/oauth2/v2.0/authorize`,
+        token: `https://login.microsoftonline.com/${tenant}/oauth2/v2.0/token`,
+        userinfo: 'https://graph.microsoft.com/v1.0/me',
+        scope: 'openid email profile User.Read',
+      },
+    };
+    const clientId = process.env[`OAUTH_${P}_CLIENT_ID`];
+    const clientSecret = process.env[`OAUTH_${P}_CLIENT_SECRET`];
+    if (!clientId || !clientSecret) {
+      fail(503, 'oauth_not_configured', `OAuth provider ${name} is not configured (set OAUTH_${P}_CLIENT_ID and OAUTH_${P}_CLIENT_SECRET)`);
+    }
+    const d = defaults[name];
+    return {
+      name, clientId: clientId!, clientSecret: clientSecret!,
+      authorizeUrl: process.env[`OAUTH_${P}_AUTHORIZE_URL`] || d.authorize,
+      tokenUrl: process.env[`OAUTH_${P}_TOKEN_URL`] || d.token,
+      userinfoUrl: process.env[`OAUTH_${P}_USERINFO_URL`] || d.userinfo,
+      emailsUrl: process.env[`OAUTH_${P}_EMAILS_URL`] || d.emails,
+      scope: process.env[`OAUTH_${P}_SCOPE`] || d.scope,
+      redirectUri: process.env[`OAUTH_${P}_REDIRECT_URI`]
+        || `${(process.env.OAUTH_REDIRECT_BASE || 'http://localhost:3000').replace(/\/$/, '')}/auth/oauth/${name}/callback`,
+    };
+  }
+
+  oauthProviders() {
+    return {
+      providers: (['google', 'github', 'microsoft'] as OAuthProviderName[]).map((name) => ({
+        provider: name,
+        configured: Boolean(process.env[`OAUTH_${name.toUpperCase()}_CLIENT_ID`] && process.env[`OAUTH_${name.toUpperCase()}_CLIENT_SECRET`]),
+      })),
+    };
+  }
+
+  oauthAuthorize(provider: string, linkUser?: UserRecord) {
+    const cfg = this.oauthConfig(provider);
+    const verifier = newOpaqueToken() + newOpaqueToken();
+    // RFC 7636 S256: plain SHA-256 of the verifier, base64url-encoded.
+    const codeChallenge = createHash('sha256').update(verifier).digest('base64url');
+    const state = signPurposeToken(linkUser?.id ?? 'anonymous', 'oauth_state', 10 * 60, {
+      provider: cfg.name, linkUserId: linkUser?.id ?? null,
+      verifierEnc: encryptSecret(verifier),
+    });
+    const url = new URL(cfg.authorizeUrl);
+    url.searchParams.set('client_id', cfg.clientId);
+    url.searchParams.set('redirect_uri', cfg.redirectUri);
+    url.searchParams.set('response_type', 'code');
+    url.searchParams.set('scope', cfg.scope);
+    url.searchParams.set('state', state);
+    url.searchParams.set('code_challenge', codeChallenge);
+    url.searchParams.set('code_challenge_method', 'S256');
+    return { provider: cfg.name, authorizationUrl: url.toString(), state, expiresInSeconds: 600 };
+  }
+
+  async oauthCallback(provider: string, body: Record<string, unknown>, ctx: AuthContext = {}): Promise<AuthHttpResult> {
+    return runWithSystemContext(() => this.oauthCallbackInner(provider, body, ctx));
+  }
+  private async oauthCallbackInner(provider: string, body: Record<string, unknown>, ctx: AuthContext = {}): Promise<AuthHttpResult> {
+    const cfg = this.oauthConfig(provider);
+    const code = typeof body?.code === 'string' ? body.code : '';
+    const state = typeof body?.state === 'string' ? body.state : '';
+    if (!code || !state) fail(400, 'validation', 'code and state are required');
+    const payload = verifyPurposeToken(state, 'oauth_state');
+    if (!payload || payload.data?.provider !== cfg.name) fail(400, 'invalid_oauth_state', 'OAuth state is invalid or expired');
+    let verifier = '';
+    try { verifier = decryptSecret(String(payload!.data?.verifierEnc ?? '')); } catch { fail(400, 'invalid_oauth_state', 'OAuth state is invalid or expired'); }
+    // Exchange the authorization code (form-encoded, PKCE verifier included).
+    let tokenJson: Record<string, unknown>;
+    try {
+      const res = await fetch(cfg.tokenUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code', code, redirect_uri: cfg.redirectUri,
+          client_id: cfg.clientId, client_secret: cfg.clientSecret, code_verifier: verifier,
+        }).toString(),
+      });
+      tokenJson = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!res.ok || typeof tokenJson.access_token !== 'string') {
+        fail(502, 'oauth_exchange_failed', `OAuth token exchange failed (${String(tokenJson.error ?? res.status)})`);
+      }
+    } catch (err) {
+      if (err instanceof HttpException) throw err;
+      fail(502, 'oauth_exchange_failed', 'OAuth token exchange failed (provider unreachable)');
+    }
+    const accessToken = tokenJson!.access_token as string;
+    let profile: Record<string, unknown>;
+    try {
+      const res = await fetch(cfg.userinfoUrl, {
+        headers: { authorization: `Bearer ${accessToken}`, accept: 'application/json', 'user-agent': 'DevPilot-AI' },
+      });
+      profile = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!res.ok) fail(502, 'oauth_userinfo_failed', 'OAuth userinfo request failed');
+    } catch (err) {
+      if (err instanceof HttpException) throw err;
+      fail(502, 'oauth_userinfo_failed', 'OAuth userinfo request failed (provider unreachable)');
+    }
+    const providerAccountId = String(profile!.sub ?? profile!.id ?? '');
+    if (!providerAccountId) fail(502, 'oauth_userinfo_failed', 'OAuth profile has no account id');
+    let email = typeof profile!.email === 'string' ? profile!.email.toLowerCase()
+      : typeof profile!.mail === 'string' ? (profile!.mail as string).toLowerCase()
+      : typeof profile!.userPrincipalName === 'string' && isEmail(profile!.userPrincipalName)
+        ? (profile!.userPrincipalName as string).toLowerCase() : null;
+    let emailVerified = profile!.email_verified === true;
+    if (cfg.name === 'github' && cfg.emailsUrl && (!email || !emailVerified)) {
+      try {
+        const res = await fetch(cfg.emailsUrl, {
+          headers: { authorization: `Bearer ${accessToken}`, accept: 'application/json', 'user-agent': 'DevPilot-AI' },
+        });
+        const emails = (await res.json().catch(() => [])) as Array<{ email?: string; primary?: boolean; verified?: boolean }>;
+        const primary = Array.isArray(emails) ? emails.find((e) => e.primary) ?? emails[0] : undefined;
+        if (primary?.email) { email = primary.email.toLowerCase(); emailVerified = primary.verified === true; }
+      } catch { /* email stays as reported by /user */ }
+    }
+    const displayName = typeof profile!.name === 'string' && profile!.name
+      ? profile!.name as string
+      : typeof profile!.displayName === 'string' && profile!.displayName
+        ? profile!.displayName as string
+        : typeof profile!.login === 'string' ? profile!.login as string
+        : email ? email.split('@')[0] : 'DevPilot user';
+
+    const linkUserId = typeof payload!.data?.linkUserId === 'string' ? payload!.data.linkUserId : null;
+    const existingLink = await this.store.findOAuthAccount(cfg.name, providerAccountId);
+    let user: UserRecord | undefined;
+    let action = 'oauth.login';
+    if (linkUserId) {
+      user = await this.store.findUserById(linkUserId);
+      if (!user) fail(400, 'invalid_oauth_state', 'OAuth state is invalid or expired');
+      if (existingLink && existingLink.userId !== user!.id) {
+        fail(409, 'oauth_account_linked_elsewhere', 'this OAuth account is already linked to another user');
+      }
+      action = 'oauth.link';
+    } else if (existingLink) {
+      user = await this.store.findUserById(existingLink.userId);
+      if (!user) fail(502, 'oauth_userinfo_failed', 'linked account no longer exists');
+    } else if (email) {
+      const byEmail = await this.store.findUserByEmail(email);
+      if (byEmail) {
+        // Auto-link only on a provider-verified email; otherwise an attacker
+        // could pre-register the victim's email at the provider.
+        if (!emailVerified) fail(409, 'oauth_email_unverified', 'provider email is not verified; log in with your password and link the account from settings');
+        user = byEmail;
+        action = 'oauth.link';
+      }
+    }
+    if (!user) {
+      if (!email) fail(502, 'oauth_userinfo_failed', 'OAuth profile has no email address');
+      user = {
+        id: randomUUID(), email: email!, name: displayName, passwordHash: '', createdAt: now(),
+        emailVerifiedAt: emailVerified ? now() : null,
+        failedLoginCount: 0, lockoutLevel: 0, lockedUntil: null,
+        totpSecretEnc: null, totpEnabledAt: null, lastLoginAt: null,
+      };
+      await this.store.createUser(user);
+      action = 'oauth.register';
+    }
+    if (!existingLink) {
+      await this.store.createOAuthAccount({
+        id: randomUUID(), userId: user!.id, provider: cfg.name, providerAccountId,
+        email, createdAt: now(), updatedAt: now(),
+      });
+    }
+    await this.audit(null, user!.id, action, 'oauth_account', providerAccountId, { provider: cfg.name });
+    if (linkUserId) {
+      return { body: { linked: true, provider: cfg.name, user: publicUser(user!) }, cookies: [] };
+    }
+    // OAuth must not bypass MFA or lockout.
+    if (user!.lockedUntil && new Date(user!.lockedUntil).getTime() > Date.now()) {
+      fail(429, 'account_locked', 'account temporarily locked after repeated failed logins');
+    }
+    if (user!.totpEnabledAt) {
+      return {
+        body: {
+          mfaRequired: true, methods: ['totp', 'recovery_code'],
+          mfaToken: signPurposeToken(user!.id, 'mfa_login', 5 * 60), expiresInSeconds: 300,
+        },
+        cookies: [],
+      };
+    }
+    return this.completeLogin(user!, user!.email, `oauth_${cfg.name}`, ctx);
+  }
+
+  async listOAuthAccounts(user: UserRecord) {
+    const accounts = await this.store.listOAuthAccounts(user.id);
+    return {
+      accounts: accounts.map((a) => ({
+        provider: a.provider, email: a.email, createdAt: a.createdAt,
+      })),
+      providers: this.oauthProviders().providers,
+    };
+  }
+
+  // --- Passkeys/WebAuthn: PARTIAL (data model only, no verification yet)
+  passkeysStatus() {
+    return {
+      implemented: false, status: 'partial',
+      detail: 'WebAuthn credential/challenge tables exist (schema + migration) but registration/assertion verification is not implemented yet; no passkey login is available.',
+    };
+  }
+  passkeysNotImplemented(): never {
+    return fail(501, 'passkeys_not_implemented', 'Passkeys/WebAuthn verification is not implemented yet (data model only)');
+  }
+
+  /** CSRF token bound to the refresh session: HMAC over the token hash, so
+   *  the server can verify the double-submit header against the cookie
+   *  without storing extra state. Rotates together with the refresh token. */
+  private csrfFor(refreshToken: string): string {
+    return createHmac('sha256', 'devpilot-csrf').update(hashOpaqueToken(refreshToken)).digest('base64url');
+  }
+
+  private shapeAuth(
+    user: UserRecord,
+    issued: { token: string; refreshToken: string; sessionId: string },
+    ctx: AuthContext,
+    extra: Record<string, unknown> = {},
+  ): AuthHttpResult {
+    if (ctx.client === 'web') {
+      // Web transport: refresh token only in an HttpOnly cookie, CSRF token
+      // in a JS-readable cookie + response body (API may be cross-origin, so
+      // the web app keeps it in memory and echoes it as x-csrf-token).
+      const csrfToken = this.csrfFor(issued.refreshToken);
+      return {
+        body: {
+          user: publicUser(user), token: issued.token, sessionId: issued.sessionId,
+          csrfToken, authTransport: 'cookie', ...extra,
+        },
+        cookies: [
+          serializeCookie('devpilot_refresh', issued.refreshToken, { httpOnly: true, maxAgeSeconds: 30 * 24 * 3600, path: '/api/v1/auth' }),
+          serializeCookie('devpilot_csrf', csrfToken, { httpOnly: false, maxAgeSeconds: 30 * 24 * 3600, path: '/api/v1/auth' }),
+        ],
+      };
+    }
+    return {
+      body: {
+        user: publicUser(user), token: issued.token, refreshToken: issued.refreshToken,
+        sessionId: issued.sessionId, authTransport: 'bearer', ...extra,
+      },
+      cookies: [],
+    };
+  }
+
+  /**
+   * CSRF bootstrap for the web app after a page reload: the access/CSRF
+   * tokens live in memory only, so the client re-derives the CSRF token from
+   * its HttpOnly refresh cookie. Safe because the response is only readable
+   * by CORS-allowlisted origins and SameSite=Lax keeps the cookie off
+   * cross-site fetches; the token alone is useless without the cookie.
+   */
+  async csrfBootstrap(ctx: AuthContext = {}) {
+    return runWithSystemContext(() => this.csrfBootstrapInner(ctx));
+  }
+  private async csrfBootstrapInner(ctx: AuthContext = {}) {
+    const raw = parseCookies(ctx.cookieHeader).devpilot_refresh ?? '';
+    if (!raw) fail(401, 'unauthorized', 'no refresh cookie present');
+    const session = await this.store.findSessionByTokenHash(hashOpaqueToken(raw));
+    if (!session || session.revokedAt || session.rotatedAt
+      || new Date(session.expiresAt).getTime() < Date.now()) {
+      fail(401, 'invalid_refresh_token', 'refresh token is invalid');
+    }
+    return { csrfToken: this.csrfFor(raw), sessionId: session!.id };
+  }
+
+  clearAuthCookies(): string[] {
+    return [
+      serializeCookie('devpilot_refresh', '', { httpOnly: true, maxAgeSeconds: 0, path: '/api/v1/auth' }),
+      serializeCookie('devpilot_csrf', '', { httpOnly: false, maxAgeSeconds: 0, path: '/api/v1/auth' }),
+    ];
   }
 
   /** Access JWT (15m) + opaque refresh token (30d, hashed at rest, rotated). */
-  private async issueTokens(user: UserRecord, familyId: string = randomUUID()) {
+  private async issueTokens(user: UserRecord, familyId: string = randomUUID(), ctx: AuthContext = {}) {
     const refreshToken = newOpaqueToken();
     const session: SessionRecord = {
       id: randomUUID(), userId: user.id, tokenHash: hashOpaqueToken(refreshToken), familyId,
       replacedById: null, rotatedAt: null, revokedAt: null,
+      userAgent: ctx.userAgent ?? null, ipAddress: ctx.ipAddress ?? null, lastUsedAt: now(),
       expiresAt: new Date(Date.now() + 30 * 24 * 3600_000).toISOString(), createdAt: now(),
     };
     await this.store.createSession(session);
     return { user: publicUser(user), token: signToken(user.id, user.email), refreshToken, sessionId: session.id };
   }
 
-  async refresh(body: Record<string, unknown>) {
-    const raw = typeof body?.refreshToken === 'string' ? body.refreshToken : '';
+  async refresh(body: Record<string, unknown>, ctx: AuthContext = {}): Promise<AuthHttpResult> {
+    return runWithSystemContext(() => this.refreshInner(body, ctx));
+  }
+  private async refreshInner(body: Record<string, unknown>, ctx: AuthContext = {}): Promise<AuthHttpResult> {
+    const cookies = parseCookies(ctx.cookieHeader);
+    const bodyToken = typeof body?.refreshToken === 'string' ? body.refreshToken : '';
+    const cookieToken = cookies.devpilot_refresh ?? '';
+    const raw = bodyToken || cookieToken;
     if (!raw) fail(400, 'validation', 'refreshToken is required');
+    const viaCookie = !bodyToken && Boolean(cookieToken);
+    if (viaCookie) {
+      // Cookie-authenticated mutation: CSRF double-submit is mandatory.
+      const header = ctx.csrfHeader ?? (typeof body?.csrfToken === 'string' ? body.csrfToken : '');
+      if (!header || !timingSafeStringEqual(header, this.csrfFor(raw))
+        || (cookies.devpilot_csrf && !timingSafeStringEqual(header, cookies.devpilot_csrf))) {
+        fail(403, 'csrf_failed', 'missing or invalid CSRF token');
+      }
+    }
     const session = await this.store.findSessionByTokenHash(hashOpaqueToken(raw));
     if (!session) fail(401, 'invalid_refresh_token', 'refresh token is invalid');
     if (session!.rotatedAt || session!.revokedAt) {
@@ -763,16 +1628,37 @@ export class DevPilotService {
     if (new Date(session!.expiresAt).getTime() < Date.now()) fail(401, 'refresh_token_expired', 'refresh token expired');
     const user = await this.store.findUserById(session!.userId);
     if (!user) fail(401, 'invalid_refresh_token', 'refresh token is invalid');
-    const issued = await this.issueTokens(user!, session!.familyId);
-    await this.store.updateSession({ ...session!, rotatedAt: now(), replacedById: issued.sessionId });
-    return issued;
+    const issued = await this.issueTokens(user!, session!.familyId, {
+      ...ctx,
+      userAgent: ctx.userAgent ?? session!.userAgent ?? null,
+      ipAddress: ctx.ipAddress ?? session!.ipAddress ?? null,
+    });
+    await this.store.updateSession({ ...session!, rotatedAt: now(), replacedById: issued.sessionId, lastUsedAt: now() });
+    // Cookie transport is sticky: a cookie refresh stays cookie-based even
+    // without the web client header.
+    return this.shapeAuth(user!, issued, viaCookie ? { ...ctx, client: 'web' } : ctx);
   }
 
-  async logout(body: Record<string, unknown>) {
-    const raw = typeof body?.refreshToken === 'string' ? body.refreshToken : '';
+  async logout(body: Record<string, unknown>, ctx: AuthContext = {}) {
+    return runWithSystemContext(() => this.logoutInner(body, ctx));
+  }
+  private async logoutInner(body: Record<string, unknown>, ctx: AuthContext = {}) {
+    const cookies = parseCookies(ctx.cookieHeader);
+    const bodyToken = typeof body?.refreshToken === 'string' ? body.refreshToken : '';
+    const cookieToken = cookies.devpilot_refresh ?? '';
+    const raw = bodyToken || cookieToken;
+    if (!bodyToken && cookieToken) {
+      const header = ctx.csrfHeader ?? '';
+      if (!header || !timingSafeStringEqual(header, this.csrfFor(raw))) {
+        fail(403, 'csrf_failed', 'missing or invalid CSRF token');
+      }
+    }
     if (raw) {
       const session = await this.store.findSessionByTokenHash(hashOpaqueToken(raw));
-      if (session && !session.revokedAt) await this.store.updateSession({ ...session, revokedAt: now() });
+      if (session && !session.revokedAt) {
+        await this.store.updateSession({ ...session, revokedAt: now() });
+        await this.audit(null, session.userId, 'auth.logout', 'session', session.id, {});
+      }
     }
     return { loggedOut: true };
   }
@@ -781,6 +1667,110 @@ export class DevPilotService {
     const revoked = await this.store.revokeAllSessions(user.id, now());
     await this.audit(null, user.id, 'auth.logout_all', 'user', user.id, { revoked });
     return { loggedOut: true, revokedSessions: revoked };
+  }
+
+  /**
+   * Account deletion (Phase 9 close; App Store 5.1.1(v) / Play requirement).
+   * DELETE /api/v1/auth/me — only ever deletes the authenticated caller.
+   *
+   * Policy (documented, enforced here):
+   * - Re-authentication: current password required; TOTP/recovery code also
+   *   required when MFA is enabled. OAuth-only accounts (no password hash)
+   *   must send confirmation: "DELETE" instead (plus MFA when enabled).
+   * - Sole-member workspaces are deleted with the account (all tenant data).
+   * - Workspaces where the caller is the sole owner but other members exist
+   *   BLOCK deletion with 409 account_deletion_blocked_sole_owner naming the
+   *   workspaces: transfer ownership or delete the workspace first. (There
+   *   is no workspace-delete/transfer endpoint yet — adding an owner member
+   *   via members management is the current unblock path.)
+   * - If another owner member exists, workspace ownerId transfers to the
+   *   earliest-joined other owner automatically.
+   * - Remaining memberships are removed. Sessions, push devices, auth
+   *   tokens, recovery codes, OAuth links, login history and private AI
+   *   conversations are erased; the email is freed for re-registration.
+   * - The user row becomes a pseudonymized tombstone (name "Deleted user",
+   *   email deleted+<id>@deleted.invalid, password/MFA erased, deletedAt
+   *   set) instead of a hard delete, because shared-workspace content
+   *   (Task.createdById is onDelete: Restrict), billing records and the
+   *   append-only audit log keep a stable actor reference. Audit rows are
+   *   retained with the real email scrubbed from metadata. Authored
+   *   shared content stays, attributed to the tombstone; tasks are
+   *   unassigned and chat/comment display names pseudonymized.
+   * - Audit is written BEFORE the deletion executes (global row + one row
+   *   per remaining shared workspace so its admins can see the departure).
+   * - Immediate effect: access tokens stop working (requireUser rejects
+   *   tombstones), refresh sessions are deleted, login is impossible.
+   */
+  async deleteAccount(user: UserRecord, body: Record<string, unknown>) {
+    this.rateLimit(`delete-account:${user.id}`);
+    if (user.deletedAt) fail(401, 'unauthorized', 'account already deleted');
+    if (user.passwordHash) {
+      const password = typeof body?.password === 'string' ? body.password : '';
+      if (!password) fail(400, 'validation', 'password is required to delete your account');
+      if (!(await verifyPassword(password, user.passwordHash))) {
+        fail(401, 'invalid_credentials', 'password confirmation failed');
+      }
+    } else if (body?.confirmation !== 'DELETE') {
+      fail(400, 'validation', 'confirmation "DELETE" is required to delete an OAuth-only account');
+    }
+    // Whole operation on the system lane: it spans every workspace the user
+    // belongs to plus personal tables; no single tenant context applies.
+    // Authorization is the re-authentication above + caller-only scope.
+    return runWithSystemContext(async () => {
+      if (user.totpEnabledAt) {
+        const code = typeof body?.mfaCode === 'string' ? body.mfaCode
+          : typeof body?.totpCode === 'string' ? body.totpCode
+          : typeof body?.code === 'string' ? body.code : '';
+        if (!code || !(await this.verifyMfaCode(user, code))) {
+          fail(401, 'invalid_mfa_code', 'a valid MFA code is required to delete your account');
+        }
+      }
+      const memberships = await this.store.listWorkspacesForUser(user.id);
+      const soleWorkspaceIds: string[] = [];
+      const ownershipTransfers: Array<{ workspaceId: string; newOwnerId: string }> = [];
+      const sharedWorkspaceIds: string[] = [];
+      const blocked: string[] = [];
+      for (const { workspace, role } of memberships) {
+        const members = await this.store.listMembers(workspace.id);
+        if (members.length <= 1) { soleWorkspaceIds.push(workspace.id); continue; }
+        sharedWorkspaceIds.push(workspace.id);
+        const otherOwners = members
+          .filter((m) => m.userId !== user.id && m.role === 'owner')
+          .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+        if (workspace.ownerId === user.id) {
+          if (otherOwners.length) {
+            ownershipTransfers.push({ workspaceId: workspace.id, newOwnerId: otherOwners[0].userId });
+          } else {
+            blocked.push(workspace.name);
+          }
+        } else if (role === 'owner' && !otherOwners.length) {
+          // Sole owner-role member even though ownerId points elsewhere.
+          blocked.push(workspace.name);
+        }
+      }
+      if (blocked.length) {
+        fail(409, 'account_deletion_blocked_sole_owner',
+          `you are the sole owner of workspace(s) with other members: ${blocked.join(', ')}. ` +
+          'Transfer ownership (add another owner) or delete the workspace first, then delete your account.');
+      }
+      // Audit BEFORE deletion (no email/name in metadata: pseudonymized).
+      await this.audit(null, user.id, 'auth.account_deleted', 'user', user.id, {
+        deletedWorkspaces: soleWorkspaceIds,
+        removedMemberships: sharedWorkspaceIds.length,
+        transferredWorkspaces: ownershipTransfers.map((t) => t.workspaceId),
+      });
+      for (const workspaceId of sharedWorkspaceIds) {
+        await this.audit(workspaceId, user.id, 'member.account_deleted', 'user', user.id, {});
+      }
+      const result = await this.store.deleteAccount(user.id, {
+        soleWorkspaceIds,
+        ownershipTransfers,
+        anonymizedEmail: `deleted+${user.id}@deleted.invalid`,
+        originalEmail: user.email.toLowerCase(),
+        at: now(),
+      });
+      return { deleted: true, emailFreed: true, ...result };
+    });
   }
 
   private publicInvitation(i: InvitationRecord) {
@@ -794,7 +1784,7 @@ export class DevPilotService {
     const email = (body.email as string).toLowerCase();
     const role = oneOf<WorkspaceRole>(body?.role, ['admin', 'member', 'viewer', 'client'], 'member', 'role');
     if (role === 'admin' && actorRole !== 'owner' && actorRole !== 'admin') fail(403, 'forbidden', 'insufficient role to invite an admin');
-    const existing = await this.store.findUserByEmail(email);
+    const existing = await runWithSystemContext(() => this.store.findUserByEmail(email));
     if (existing && await this.store.findMember(workspaceId, existing.id)) fail(409, 'already_member', 'that user is already a workspace member');
     const token = newOpaqueToken();
     const invitation: InvitationRecord = {
@@ -804,9 +1794,27 @@ export class DevPilotService {
     };
     await this.store.createInvitation(invitation);
     await this.audit(workspaceId, user.id, 'invitation.create', 'invitation', invitation.id, { email, role });
-    // Raw token returned once to the inviter (email delivery is a later phase;
-    // the inviter shares the link). Only its hash is stored.
-    return { invitation: this.publicInvitation(invitation), inviteToken: token };
+    // Phase 9 merge: with an email provider configured the invitation is
+    // actually emailed and the raw token is not returned. On send failure
+    // (or with no provider) the token is returned once to the inviter —
+    // the previous explicit behaviour — so the invite is never stuck.
+    // Only the token hash is stored either way.
+    if (this.email().configured) {
+      const workspace = await this.store.findWorkspace(workspaceId);
+      const sent = await this.sendTemplatedEmail('invitation', this.emailLocale(body?.locale), email, {
+        name: email.split('@')[0], inviterName: user.name,
+        workspaceName: workspace?.name ?? workspaceId, role,
+        actionUrl: `${this.webBaseUrl()}/invitations/accept?token=${encodeURIComponent(token)}`,
+        expiresIn: this.emailLocale(body?.locale) === 'ar' ? '7 أيام' : '7 days',
+      }, existing?.id ?? null, 'invitation');
+      await this.audit(workspaceId, user.id, 'invitation.email', 'invitation', invitation.id,
+        { email, delivery: sent.delivery, provider: sent.provider });
+      return {
+        invitation: this.publicInvitation(invitation), delivery: sent.delivery, provider: sent.provider,
+        ...(sent.delivery === 'failed' ? { inviteToken: token, error: sent.error } : {}),
+      };
+    }
+    return { invitation: this.publicInvitation(invitation), inviteToken: token, delivery: 'returned_once_no_email_provider' };
   }
 
   async listInvitations(user: UserRecord, workspaceId: string) {
@@ -823,7 +1831,12 @@ export class DevPilotService {
     return { revoked: true, id: invitationId };
   }
 
+  /** Joining a workspace the user is not a member of yet: token-hash lookup
+   *  + membership insert run on the system lane (documented RLS gap). */
   async acceptInvitation(user: UserRecord, body: Record<string, unknown>) {
+    return runWithSystemContext(() => this.acceptInvitationInner(user, body));
+  }
+  private async acceptInvitationInner(user: UserRecord, body: Record<string, unknown>) {
     const raw = typeof body?.token === 'string' ? body.token : '';
     if (!raw) fail(400, 'validation', 'token is required');
     const inv = await this.store.findInvitationByTokenHash(hashOpaqueToken(raw));
@@ -839,6 +1852,191 @@ export class DevPilotService {
     await this.audit(inv!.workspaceId, user.id, 'invitation.accept', 'invitation', inv!.id, { email: inv!.email, role: inv!.role });
     const workspace = await this.store.findWorkspace(inv!.workspaceId);
     return { workspace: workspace ? { ...workspace, role: inv!.role } : null, role: inv!.role };
+  }
+
+  // ------------------------------------------- Phase 9 merge: integrations
+
+  /** Platform-admin gate for the email delivery log (same allowlist and
+   *  404-for-non-admins posture as platform-service). */
+  private requirePlatformAdmin(user: UserRecord) {
+    const allow = (process.env.PLATFORM_ADMIN_EMAILS ?? '').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean);
+    if (!allow.includes(user.email.toLowerCase())) fail(404, 'not_found', 'not found');
+  }
+
+  /** Delivery log (metadata only: recipient/subject/status, never bodies
+   *  or tokens) + provider configuration state. Platform admin only. */
+  async emailDeliveries(user: UserRecord, limitRaw?: string) {
+    this.requirePlatformAdmin(user);
+    const email = this.email();
+    const limit = Math.min(200, Math.max(1, Number(limitRaw) || 100));
+    return {
+      configured: email.configured, provider: email.provider.name, missing: email.missing,
+      deliveries: this.emailDeliveryLog.list(limit),
+    };
+  }
+
+  /** AI provider test-connection (ai-routing): models probe by default,
+   *  optional one-token chat probe. ai:manage (owner/admin); non-members
+   *  get 404 via requirePermission. The stored key is decrypted server-side
+   *  and never returned. */
+  async testAiProviderConnection(user: UserRecord, providerId: string, body: Record<string, unknown> = {}) {
+    const record = await this.byId(() => this.store.findAiProvider(providerId));
+    if (!record) fail(404, 'not_found', 'AI provider not found');
+    await this.requirePermission(user.id, record!.workspaceId, 'ai:manage');
+    const probe = oneOf(body?.probe, ['models', 'chat'] as const, 'models', 'probe');
+    let apiKey: string | null = null;
+    if (record!.apiKeyEnc) {
+      try { apiKey = decryptApiKey(record!.apiKeyEnc); }
+      catch { fail(503, 'ai_key_decrypt_failed', 'Stored AI API key cannot be decrypted (check AI_ENCRYPTION_KEY)'); }
+    }
+    const result = await testProviderConnection({
+      id: record!.id, kind: record!.kind, baseUrl: record!.baseUrl, apiKey,
+      models: record!.models, temperature: record!.temperature, maxTokens: record!.maxTokens,
+      isActive: record!.isActive, monthlyTokenLimit: record!.monthlyTokenLimit,
+    }, { probe });
+    await this.audit(record!.workspaceId, user.id, 'ai.provider.test_connection', 'ai_provider', record!.id,
+      { kind: record!.kind, probe, ok: result.ok, errorCode: result.errorCode, latencyMs: result.latencyMs });
+    return { providerId: record!.id, kind: record!.kind, name: record!.name, ...result };
+  }
+
+  /** GitHub App configuration status for a workspace. Members may read it;
+   *  without app keys the state is explicit (configured:false + missing
+   *  env names) rather than an error, so UIs can render setup guidance. */
+  async githubAppStatus(user: UserRecord, workspaceId: string) {
+    await this.requirePermission(user.id, workspaceId, 'workspace:read');
+    const client = GithubAppClient.fromEnv();
+    return {
+      configured: client.configured,
+      appId: process.env.GITHUB_APP_ID ?? null,
+      webhookSecretConfigured: Boolean(process.env.GITHUB_APP_WEBHOOK_SECRET),
+      missing: client.configured ? [] : ['GITHUB_APP_ID', 'GITHUB_APP_PRIVATE_KEY'].filter((k) => !process.env[k]),
+      // Honest limit: installation->workspace binding needs a schema table
+      // (owned by the schema/RLS worker); until then repo listing is
+      // owner/admin-only, audited, and optionally env-allowlisted.
+      installationBinding: 'not_persisted_yet',
+    };
+  }
+
+  /** Repositories visible to a GitHub App installation. Owner/admin only
+   *  (members:manage), audited. No app keys -> 503 github_app_not_configured.
+   *  If GITHUB_APP_ALLOWED_INSTALLATION_IDS is set, only those ids are
+   *  accepted (404 otherwise) until installation binding is persisted. */
+  async githubAppInstallationRepos(user: UserRecord, workspaceId: string, installationIdRaw: string) {
+    await this.requirePermission(user.id, workspaceId, 'members:manage');
+    const installationId = Number(installationIdRaw);
+    if (!Number.isInteger(installationId) || installationId <= 0) {
+      fail(400, 'validation', 'installationId must be a positive integer');
+    }
+    const allow = (process.env.GITHUB_APP_ALLOWED_INSTALLATION_IDS ?? '')
+      .split(',').map((x) => Number(x.trim())).filter((n) => Number.isInteger(n) && n > 0);
+    if (allow.length && !allow.includes(installationId)) fail(404, 'not_found', 'installation not found');
+    const client = GithubAppClient.fromEnv();
+    try {
+      const repositories = await client.listInstallationRepositories(installationId);
+      await this.audit(workspaceId, user.id, 'github_app.installation_repos', 'github_installation',
+        String(installationId), { count: repositories.length });
+      return { installationId, repositories };
+    } catch (err) {
+      if (err instanceof GithubAppNotConfiguredError) {
+        fail(503, 'github_app_not_configured', `GitHub App is not configured (missing: ${err.missing.join(', ')})`);
+      }
+      if (err instanceof GithubAppError) fail(502, 'github_app_error', err.message.slice(0, 300));
+      throw err;
+    }
+  }
+
+  /** Push test-send for a workspace owner/admin: sends to the caller's own
+   *  registered devices only. Without Expo config -> explicit
+   *  not_configured (no network call). Raw device tokens never returned;
+   *  DeviceNotRegistered tokens are pruned from the caller's devices. */
+  async pushTestSend(user: UserRecord, workspaceId: string, body: Record<string, unknown> = {}) {
+    await this.requirePermission(user.id, workspaceId, 'members:manage');
+    const devices = await this.store.listPushDevices(user.id);
+    const sender = ExpoPushSender.fromEnv(process.env, {
+      onDeadTokens: async (tokens) => {
+        for (const d of devices) if (tokens.includes(d.token)) await this.store.deletePushDevice(user.id, d.id);
+      },
+    });
+    if (!sender.configured) {
+      return { status: 'not_configured', configured: false, deviceCount: devices.length,
+        detail: 'Set EXPO_ACCESS_TOKEN (or EXPO_PUSH_ENABLED=1 for dev) to enable push sending.' };
+    }
+    if (!devices.length) return { status: 'no_devices', configured: true, deviceCount: 0 };
+    const title = typeof body?.title === 'string' && body.title.trim() ? body.title.trim().slice(0, 120) : 'DevPilot AI';
+    const text = typeof body?.body === 'string' && body.body.trim() ? body.body.trim().slice(0, 500)
+      : 'Test push from DevPilot AI';
+    const result = await sender.send(devices.map((d) => ({
+      to: d.token, title, body: text, data: { kind: 'test', workspaceId }, priority: 'high' as const,
+    })));
+    await this.audit(workspaceId, user.id, 'push.test_send', 'push_device', null,
+      { status: result.status, devices: devices.length, deadTokens: result.deadTokens.length });
+    return {
+      status: result.status, configured: result.configured, deviceCount: devices.length,
+      tickets: result.tickets.map((t) => ({ status: t.status, id: t.id, errorCode: t.errorCode, message: t.message })),
+      invalidTokenCount: result.invalidTokens.length,
+      deadTokenCount: result.deadTokens.length,
+      failures: result.failures.map((f) => ({ count: f.tokens.length, error: f.error })),
+    };
+  }
+
+  /**
+   * Knowledge-base document ingest (Phase 9 merge): the existing text path
+   * is unchanged; binary/structured uploads are parsed by rag/parsers first
+   * (PDF/DOCX via contentBase64, CSV/JSON/code/OpenAPI via content+filename
+   * or base64) and the extracted text goes through the same chunk/embed/
+   * persist path. Parser warnings are surfaced, never silent. The old 415
+   * for PDF becomes acceptance (422 only when no text could be extracted).
+   */
+  async createAiDocument(user: UserRecord, workspaceId: string, body: Record<string, unknown>) {
+    const filename = typeof body?.filename === 'string' && body.filename.trim()
+      ? body.filename.trim().slice(0, 300) : null;
+    const mimeType = typeof body?.mimeType === 'string' ? body.mimeType.slice(0, 200) : null;
+    const content = typeof body?.content === 'string' ? body.content : '';
+    const base64 = typeof body?.contentBase64 === 'string' ? body.contentBase64 : null;
+    const format = filename ? detectFormat(filename, mimeType) : null;
+    const isBinaryUpload = Boolean(base64) || content.startsWith('%PDF')
+      || (format !== null && format !== 'txt' && format !== 'markdown' && format !== 'text');
+    if (!isBinaryUpload) return this.ai.createDocument(user, workspaceId, body);
+
+    let data: Buffer;
+    if (base64) {
+      if (base64.length > 7_500_000) fail(413, 'payload_too_large', 'contentBase64 exceeds the 5MB document cap');
+      data = Buffer.from(base64, 'base64');
+      if (!data.length) fail(400, 'validation', 'contentBase64 did not decode to any bytes');
+    } else if (content.startsWith('%PDF')) {
+      data = Buffer.from(content, 'latin1');
+    } else {
+      data = Buffer.from(content, 'utf8');
+    }
+    let parsed;
+    try {
+      parsed = parseDocument(
+        { filename: filename ?? (content.startsWith('%PDF') ? 'document.pdf' : 'document.txt'), mimeType, data },
+        { maxBytes: 5 * 1024 * 1024 },
+      );
+    } catch (err) {
+      if (err instanceof RagParseError) {
+        const status = err.code === 'too_large' ? 413 : err.code === 'unsupported_format' ? 415 : 422;
+        fail(status, err.code, err.message);
+      }
+      throw err;
+    }
+    if (!parsed!.text.trim()) {
+      fail(422, 'document_no_text',
+        `no extractable text in ${filename ?? 'document'} (warnings: ${parsed!.warnings.join(', ') || 'none'}); scanned/image PDFs need OCR, which is not implemented`);
+    }
+    const title = typeof body?.title === 'string' && body.title.trim()
+      ? body.title.trim() : (parsed!.title ?? filename ?? 'Document');
+    const created = await this.ai.createDocument(user, workspaceId, { title, content: parsed!.text.slice(0, 500_000) });
+    return {
+      ...created,
+      format: parsed!.format,
+      warnings: [
+        ...parsed!.warnings,
+        ...(parsed!.text.length > 500_000 ? ['extracted_text_truncated_to_500000_chars'] : []),
+      ],
+      sections: parsed!.sections.length,
+    };
   }
 
   async listAudit(user: UserRecord, workspaceId: string | undefined) {
@@ -934,7 +2132,7 @@ export class DevPilotService {
   }
 
   private async repositoryFor(user: UserRecord, id: string, permission: string): Promise<Repository> {
-    const repo = await this.store.findRepository(id);
+    const repo = await this.byId(() => this.store.findRepository(id));
     if (!repo) fail(404, 'not_found', 'repository not found');
     await this.requirePermission(user.id, repo!.workspaceId, permission);
     return repo!;
@@ -1048,7 +2246,12 @@ export class DevPilotService {
     return { received: true, duplicate: duplicates > 0 && processed === 0, processed };
   }
 
+  /** Webhook ingestion has no tenant session: system lane; the workspace is
+   *  resolved from the signed payload inside. */
   async handleGithubWebhook(rawBody: Buffer, headers: Record<string, string | undefined>) {
+    return runWithSystemContext(() => this.handleGithubWebhookInner(rawBody, headers));
+  }
+  private async handleGithubWebhookInner(rawBody: Buffer, headers: Record<string, string | undefined>) {
     const secret = process.env.GITHUB_WEBHOOK_SECRET;
     if (!secret) fail(503, 'webhook_not_configured', 'GITHUB_WEBHOOK_SECRET is not configured on the server');
     const signature = headers['x-hub-signature-256'] ?? '';
@@ -1107,6 +2310,9 @@ export class DevPilotService {
   }
 
   async handleGitlabWebhook(rawBody: Buffer, headers: Record<string, string | undefined>) {
+    return runWithSystemContext(() => this.handleGitlabWebhookInner(rawBody, headers));
+  }
+  private async handleGitlabWebhookInner(rawBody: Buffer, headers: Record<string, string | undefined>) {
     const secret = process.env.GITLAB_WEBHOOK_SECRET;
     if (!secret) fail(503, 'webhook_not_configured', 'GITLAB_WEBHOOK_SECRET is not configured on the server');
     const provided = Buffer.from(hashOpaqueToken(headers['x-gitlab-token'] ?? ''));

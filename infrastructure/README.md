@@ -327,3 +327,50 @@ TARGET_DATABASE_URL=postgresql://user:pass@host:5432/devpilot_restore_test \
   real customer data exists.
 - Single-host compose is not highly available; managed Postgres /
   multi-host orchestration is a later, owner-approved decision.
+
+## Phase 9 update (2027-01-01)
+
+Supersedes the Phase 8 limits above where they conflict; full detail
+and measured numbers in `docs/phase9-infra.md`.
+
+- **CI hardened** (`.github/workflows/ci.yml`): lint/syntax job
+  (runs `npm run lint` automatically if a lint script is added —
+  none exists yet), integration job with real Postgres (pgvector
+  pg16) + Redis services (`prisma migrate deploy` from scratch, API
+  on the Prisma store, `scripts/integration-smoke.mjs` incl. tenant
+  isolation), gitleaks history scan + Semgrep SAST (report-only
+  until triaged), container build + Trivy scan (CRITICAL fixable =
+  gate) + hadolint. Gate vs report-only policy is documented in the
+  workflow header.
+- **Staging deploy workflow** (`.github/workflows/deploy-staging.yml`):
+  manual dispatch only, protected `staging` environment (required
+  reviewers), confirmation phrase, pinned-tag validation — and the
+  deploy step is hard-disabled (`if: false`). Nothing deploys.
+  Enablement checklist is in the file header.
+- **Branch protection / environments / repo security settings:**
+  `infrastructure/BRANCH_PROTECTION.md` (exact required-check names,
+  CODEOWNERS + dependabot proposals — those two files are outside
+  the Phase 9 infra ownership and still need an integrator).
+- **DR:** `infrastructure/DR_RUNBOOK.md` — proposed RPO/RTO tiers
+  (daily backup RPO 24h / host-loss RTO 4h floor; PITR ≤5min RPO
+  recommended before paying customers), 3-2-1 policy, playbooks.
+- **Backups:** `backup-db.sh` gained optional AES-256-CBC/PBKDF2
+  encryption (`--encrypt`, passphrase via env/file, roundtrip-
+  verified before publishing), `--retention-count`, JSON manifest
+  (incl. plaintext SHA-256), and a concurrency lock. `restore-db.sh`
+  gained `.dump.enc` decryption, `--verify-only`, and
+  `--require-checksum`. Verified locally with stub pg_dump/pg_restore
+  (no client tools here) — first real rehearsal remains a launch gate.
+- **Load:** `scripts/load/` (k6 primary, Artillery alternative,
+  zero-dependency Node fallback). Phase 9 local run at concurrency
+  50/100, 2,000 requests/scenario, in-memory store: 0 errors in
+  24,000 measured requests across two runs; p95 ranges and caveats
+  in `docs/phase9-infra.md`. Local ≠ production.
+- **nginx:** default-server catch-alls (444 / TLS handshake reject),
+  `server_tokens off`, OCSP stapling, connection/body timeouts, and
+  the auth rate-limit regex now covers Phase 9 credential endpoints
+  (reset/verify/MFA/OAuth). Still not `nginx -t`-validated (no nginx
+  binary here).
+- **Dockerfile/compose review:** defects found are listed with
+  severity and fixes in `docs/phase9-infra.md`; those files were
+  outside Phase 9 infra ownership, so they were not edited here.

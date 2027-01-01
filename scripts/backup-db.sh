@@ -75,7 +75,7 @@ ENCRYPT=0
 [ "${BACKUP_ENCRYPT:-0}" = "1" ] && ENCRYPT=1
 PASSPHRASE_FILE="${BACKUP_PASSPHRASE_FILE:-}"
 
-usage() { awk '/^set -euo/{exit} /^#/{sub(/^# ?/,""); print}' "$0"; }
+usage() { awk 'NR==1{next} /^set -euo/{exit} /^#/{sub(/^# ?/,""); print}' "$0"; }
 
 while [ $# -gt 0 ]; do
   case "$1" in

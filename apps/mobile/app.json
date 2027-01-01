@@ -1,1 +1,61 @@
-{"expo":{"android":{"adaptiveIcon":{"backgroundColor":"#101B3D","foregroundImage":"./assets/icon.png"},"package":"ps.futuremind.devpilot"},"experiments":{"typedRoutes":false},"extra":{"apiUrl":"http://localhost:4000/api/v1"},"icon":"./assets/icon.png","ios":{"bundleIdentifier":"ps.futuremind.devpilot","supportsTablet":true},"name":"DevPilot AI","orientation":"portrait","plugins":["expo-router","expo-secure-store",["expo-notifications",{"color":"#7025D9"}],"expo-local-authentication"],"scheme":"devpilot","slug":"devpilot-ai","splash":{"backgroundColor":"#0B0F19","image":"./assets/splash.png","resizeMode":"contain"},"userInterfaceStyle":"automatic","version":"0.1.0"}}
+{
+  "expo": {
+    "android": {
+      "adaptiveIcon": {
+        "backgroundColor": "#101B3D",
+        "foregroundImage": "./assets/icon.png"
+      },
+      "package": "ps.futuremind.devpilot",
+      "versionCode": 1,
+      "allowBackup": false
+    },
+    "experiments": {
+      "typedRoutes": false
+    },
+    "extra": {
+      "apiUrl": "http://localhost:4000/api/v1"
+    },
+    "icon": "./assets/icon.png",
+    "ios": {
+      "bundleIdentifier": "ps.futuremind.devpilot",
+      "supportsTablet": true,
+      "buildNumber": "1",
+      "config": {
+        "usesNonExemptEncryption": false
+      },
+      "infoPlist": {
+        "NSFaceIDUsageDescription": "DevPilot AI uses Face ID to unlock the app when biometric lock is enabled. / يستخدم DevPilot AI بصمة الوجه لفتح التطبيق عند تفعيل القفل البيومتري."
+      }
+    },
+    "name": "DevPilot AI",
+    "orientation": "portrait",
+    "plugins": [
+      "expo-router",
+      "expo-secure-store",
+      [
+        "expo-notifications",
+        {
+          "color": "#7025D9"
+        }
+      ],
+      [
+        "expo-local-authentication",
+        {
+          "faceIDPermission": "DevPilot AI uses Face ID to unlock the app when biometric lock is enabled."
+        }
+      ]
+    ],
+    "scheme": "devpilot",
+    "slug": "devpilot-ai",
+    "splash": {
+      "backgroundColor": "#0B0F19",
+      "image": "./assets/splash.png",
+      "resizeMode": "contain"
+    },
+    "userInterfaceStyle": "automatic",
+    "version": "0.1.0",
+    "runtimeVersion": {
+      "policy": "appVersion"
+    }
+  }
+}

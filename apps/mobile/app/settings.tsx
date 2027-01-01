@@ -10,6 +10,9 @@ export default function Settings() {
   const [apiUrl, setApiUrl] = useState(settings.apiUrl);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [deleteOpen, setDeleteOpen] = useState(false);
+  const [deletePassword, setDeletePassword] = useState('');
+  const [deleteMfa, setDeleteMfa] = useState('');
 
   const setLang = async (lang: 'ar' | 'en') => {
     await updateSettings({ lang });
@@ -22,6 +25,23 @@ export default function Settings() {
     try {
       const res = await registerPushDevice(api);
       setNotice(res === 'registered' ? t('pushRegistered') : res === 'denied' ? t('pushDenied') : t('error'));
+    } catch (err) { setNotice(errorText(err, t('offline'))); }
+    finally { setBusy(false); }
+  };
+
+  const deleteAccount = async () => {
+    setBusy(true); setNotice(null);
+    try {
+      await api.request('/auth/me', {
+        method: 'DELETE',
+        body: JSON.stringify({
+          password: deletePassword,
+          ...(deleteMfa.trim() ? { mfaCode: deleteMfa.trim() } : {}),
+        }),
+      });
+      // Account is gone server-side (sessions/devices revoked); clear the
+      // local session and return to the signed-out state.
+      await signOut();
     } catch (err) { setNotice(errorText(err, t('offline'))); }
     finally { setBusy(false); }
   };
@@ -70,6 +90,23 @@ export default function Settings() {
         <Switch value={settings.biometric} onValueChange={(v) => void updateSettings({ biometric: v })}
           trackColor={{ true: colors.primary }} />
       </View>
+
+      <H2>{t('deleteAccount')}</H2>
+      {!deleteOpen ? (
+        <Btn title={t('deleteAccount')} tone="danger" onPress={() => setDeleteOpen(true)} />
+      ) : (
+        <>
+          <Muted>{t('deleteAccountWarning')}</Muted>
+          <Field label={t('deleteAccountPassword')} value={deletePassword}
+            onChangeText={setDeletePassword} secureTextEntry autoCapitalize="none" />
+          <Field label={t('deleteAccountMfa')} value={deleteMfa}
+            onChangeText={setDeleteMfa} keyboardType="number-pad" autoCapitalize="none" />
+          <Btn title={t('deleteAccountConfirm')} tone="danger"
+            disabled={busy || !deletePassword} onPress={() => void deleteAccount()} />
+          <Btn title={t('cancel')} tone="ghost" disabled={busy}
+            onPress={() => { setDeleteOpen(false); setDeletePassword(''); setDeleteMfa(''); }} />
+        </>
+      )}
 
       {notice ? <ErrorBox message={notice} /> : null}
       <Btn title={t('logout')} tone="danger" onPress={() => void signOut()} />

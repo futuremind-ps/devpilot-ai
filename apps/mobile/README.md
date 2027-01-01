@@ -55,16 +55,30 @@ API_URL=http://localhost:4100 node scripts/smoke.mjs  # client vs live API
 
 ## Store release (not done — owner accounts required)
 
-No store submission has happened. To ship:
+No store submission has happened. EAS profiles are configured in
+`eas.json` (development = dev client/simulator/APK + localhost API;
+preview = internal device APK; production = store AAB + autoIncrement,
+channels per profile, remote app-version source). No account/project ids
+or credentials are committed — `submit` profiles are intentionally empty.
+
+Before any preview/production build, set `EXPO_PUBLIC_API_URL` to the real
+HTTPS API (EAS env or profile env): the app prefers it over
+`extra.apiUrl`, and without it the build falls back to the localhost dev
+default, which must never ship. Full checklist — including the verified
+**account-deletion gap** (Apple 5.1.1(v) / Play blocker: no
+`DELETE /auth/me` endpoint or in-app UI exists yet) — in
+`docs/phase9-admin-mobile.md`. To ship:
 
 1. Create an Expo account + EAS project (`eas init`), put the project id in
    `app.json` → `extra.eas.projectId` (also enables push tokens in builds).
 2. Apple Developer Program ($99/yr) and Google Play Console ($25 once)
    accounts under FutureMind.ps; bundle id / package are
    `ps.futuremind.devpilot` (change before first submission if needed).
-3. `eas build --profile production --platform all`, then
+3. Implement in-app account deletion (API endpoint + Settings UI) — store
+   review blocker, spec in `docs/phase9-admin-mobile.md`.
+4. `eas build --profile production --platform all`, then
    `eas submit --profile production` with store credentials; configure
    APNs key + FCM service account in EAS for push delivery, and implement
    the server-side sender before advertising push.
-4. Privacy policy URL, store listing (ar/en), screenshots, data-safety /
+5. Privacy policy URL, store listing (ar/en), screenshots, data-safety /
    privacy-nutrition forms — all owner decisions.

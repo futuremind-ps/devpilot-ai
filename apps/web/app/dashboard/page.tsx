@@ -2,7 +2,7 @@
 import Link from 'next/link';
 import { useCallback, useEffect, useState } from 'react';
 import { useTranslations } from 'next-intl';
-import { ApiError, api, getToken, logoutEverywhere } from '../../lib/api';
+import { ApiError, api, logoutEverywhere, restoreSession } from '../../lib/api';
 import { useLocale } from '../../lib/i18n';
 import {
   EMPTY_FILTERS,
@@ -15,6 +15,7 @@ import AiSection from './components/AiSection';
 import AutomationSection from './components/AutomationSection';
 import BillingSection from './components/BillingSection';
 import ChatSection from './components/ChatSection';
+import DeleteAccountSection from './components/DeleteAccountSection';
 import CrmSection from './components/CrmSection';
 import KanbanBoard from './components/KanbanBoard';
 import MonitoringSection from './components/MonitoringSection';
@@ -118,9 +119,11 @@ export default function Dashboard() {
     api<{ status: string; store: string }>('/health', { auth: false })
       .then((h) => setHealth(`${h.status} (${h.store})`))
       .catch(() => setHealth(t('dashboard.apiUnreachable')));
-    if (!getToken()) return;
+    // Phase 9 merge: access token is memory-only, so after a reload it is
+    // gone — restore it from the HttpOnly refresh cookie before gating.
     (async () => {
       try {
+        if (!(await restoreSession())) return;
         const me = await api<{ user: PublicUser }>('/auth/me');
         setUser(me.user);
         const ws = await api<{ workspaces: Workspace[] }>('/workspaces');
@@ -397,6 +400,8 @@ export default function Dashboard() {
             </div>
             {role === 'viewer' && workspaceId && <p className="muted">{t('dashboard.viewerReadOnly')}</p>}
           </section>
+
+          <DeleteAccountSection onDeleted={logout} />
 
           {workspaceId && !isClient && <SummarySection summary={summary} tasks={tasks} />}
 

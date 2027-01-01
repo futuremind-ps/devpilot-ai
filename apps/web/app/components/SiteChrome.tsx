@@ -15,7 +15,7 @@ const NAV = [
 /** Shared marketing header: skip link, landmark nav, language + auth actions. */
 export function SiteHeader() {
   const t = useTranslations();
-  const { toggleLocale } = useLocale();
+  const { locale, toggleLocale } = useLocale();
   const pathname = usePathname();
   return (
     <header>
@@ -28,7 +28,7 @@ export function SiteHeader() {
           {NAV.map(({ href, key }) => (
             <Link key={href} href={href} aria-current={pathname === href ? 'page' : undefined}>{t(key)}</Link>
           ))}
-          <button className="btn secondary" type="button" onClick={toggleLocale}>{t('common.toggleLanguage')}</button>
+          <button className="btn secondary" type="button" onClick={toggleLocale} lang={locale === 'ar' ? 'en' : 'ar'}>{t('common.toggleLanguage')}</button>
           <Link href="/login">{t('common.login')}</Link>
           <Link className="btn" href="/register">{t('common.register')}</Link>
         </span>
@@ -73,7 +73,7 @@ export function MarketingShell({ children }: { children: ReactNode }) {
   return (
     <div className="wrap">
       <SiteHeader />
-      <main id="main">{children}</main>
+      <main id="main" tabIndex={-1}>{children}</main>
       <SiteFooter />
     </div>
   );

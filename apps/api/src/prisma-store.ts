@@ -1,6 +1,7 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { PrismaClient } from '@prisma/client';
 import type { AiCodeReview, AiConversation, AiDocument, AiFeatureModels, AiMessage, AiProjectDraft, AiProviderKind, AppNotification, CiStatus, CodeReviewFinding, FindingSeverity, Integration, Label, Milestone, MilestoneStatus, NotificationType, Project, ProjectPlan, ProjectStatus, RepoBranch, RepoCheckRun, RepoCommit, RepoIssue, RepoProvider, RepoPullRequest, RepoRelease, Repository, SecurityFinding, SecurityScan, ApiMonitor, Incident, MonitorCheck, Sprint, SprintStatus, Task, TaskComment, TaskDependency, TaskPriority, TaskStatus, WorkspaceRole } from '@devpilot/shared';
-import type { BusinessEntityKind, BusinessRecord, AiChunkRecord, AiProviderRecord, AiUsageRecord, AuditRecord, FeatureFlagRecord, InvitationRecord, MemberRecord, PlatformCounts, PushDeviceRecord, SessionRecord, Store, UserRecord, WebhookEventRecord, WorkspaceRecord } from './store';
+import type { AuthDeliveryRecord, AuthTokenPurpose, AuthTokenRecord, BusinessEntityKind, BusinessRecord, AiChunkRecord, AiProviderRecord, AiUsageRecord, AuditRecord, DeleteAccountPlan, DeleteAccountResult, FeatureFlagRecord, InvitationRecord, LoginEventRecord, MemberRecord, OAuthAccountRecord, OAuthProviderName, PlatformCounts, PushDeviceRecord, RecoveryCodeRecord, SessionRecord, Store, UserRecord, WebhookEventRecord, WorkspaceRecord } from './store';
 
 const roleToDb = (r: WorkspaceRole) => r.toUpperCase() as 'OWNER' | 'ADMIN' | 'MEMBER' | 'VIEWER' | 'CLIENT';
 const roleFromDb = (r: string) => r.toLowerCase() as WorkspaceRole;
@@ -14,23 +15,248 @@ const iso = (d: Date) => d.toISOString();
 const isoOrNull = (d: Date | null) => (d ? d.toISOString() : null);
 
 /**
+ * Row-Level Security tenant context (Phase 9, migration
+ * 20270101021000_phase9_rls, docs/phase9-rls.md).
+ *
+ * Policies are default-deny and read three transaction-local settings:
+ * app.workspace_id / app.user_id / app.bypass_rls. Every Prisma model
+ * operation below runs inside a transaction that first binds those settings
+ * (set_config(..., is_local=true)), so a pooled connection can never leak a
+ * previous request's tenant into the next one.
+ *
+ * Context resolution, in order:
+ *  1. Explicit AsyncLocalStorage context from runWithTenantContext() /
+ *     runWithSystemContext(). The service should bind this per request right
+ *     after its membership check; that is the intended end state.
+ *  2. Auto-bound from the operation arguments when they carry a string
+ *     workspaceId and/or userId (where/data/create, incl. compound-unique
+ *     objects). This makes list/create paths tenant-bound today without any
+ *     service change. Models whose policy needs BOTH ids (Notification,
+ *     AiConversation) only auto-bind when both are present (Notification
+ *     insert needs only workspaceId); otherwise they fall through.
+ *  3. Bypass lane (app.bypass_rls='on') for operations with no tenant
+ *     context: pre-auth lookups by email/token hash, webhook ingestion,
+ *     monitor/automation sweeps, super-admin/platform counts, and — until
+ *     the service binds (1) — by-id find/update/delete calls that carry no
+ *     workspaceId argument. Those remain guarded by the service's
+ *     membership check + 404; RLS does not yet back them. This is a
+ *     documented transitional gap, not a silent one: set
+ *     RLS_REQUIRE_CONTEXT=1 to turn step 3 into default-deny once the
+ *     service binds a context for every tenant request (pre-auth/system
+ *     paths must then use runWithSystemContext() explicitly).
+ *
+ * RLS only bites when the API connects as the non-owner `devpilot_app`
+ * role; as owner/superuser Postgres bypasses policies and this binding is
+ * a harmless no-op. Production DATABASE_URL must use devpilot_app.
+ */
+export interface TenantContext {
+  workspaceId?: string;
+  userId?: string;
+  /** Trusted system operation with no tenant (see above). */
+  bypass?: boolean;
+}
+const tenantContext = new AsyncLocalStorage<TenantContext>();
+export function runWithTenantContext<T>(ctx: TenantContext, fn: () => Promise<T>): Promise<T> {
+  return tenantContext.run(ctx, fn);
+}
+export function runWithSystemContext<T>(fn: () => Promise<T>): Promise<T> {
+  return tenantContext.run({ bypass: true }, fn);
+}
+export function getTenantContext(): TenantContext | undefined {
+  return tenantContext.getStore();
+}
+/**
+ * Bind the context for the remainder of the current async (request) scope.
+ * Used by the service gate: requireUser binds { userId }, then
+ * requirePermission — after the membership check passes — rebinds
+ * { workspaceId, userId } so every subsequent store operation in the
+ * request (including by-id find/update/delete and sub-service calls that
+ * share the gate) runs tenant-bound under RLS. Each HTTP request runs in
+ * its own async context, so enterWith cannot leak into another request;
+ * nested runWith*Context calls still override and restore correctly.
+ */
+export function enterTenantContext(ctx: TenantContext): void {
+  tenantContext.enterWith(ctx);
+}
+
+type ResolvedContext = { workspaceId: string; userId: string; bypass: boolean };
+const BYPASS: ResolvedContext = { workspaceId: '', userId: '', bypass: true };
+const DENY: ResolvedContext = { workspaceId: '', userId: '', bypass: false };
+
+function extractIds(args: unknown): { workspaceId?: string; userId?: string } {
+  const out: { workspaceId?: string; userId?: string } = {};
+  if (!args || typeof args !== 'object') return out;
+  const a = args as Record<string, unknown>;
+  const scan = (obj: unknown) => {
+    if (!obj || typeof obj !== 'object') return;
+    for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+      if (k === 'workspaceId' && typeof v === 'string' && v) out.workspaceId ??= v;
+      else if (k === 'userId' && typeof v === 'string' && v) out.userId ??= v;
+      // Compound-unique where objects, e.g. { workspaceId_userId: {...} }.
+      else if ((k.includes('workspaceId') || k.includes('userId')) && v && typeof v === 'object') scan(v);
+    }
+  };
+  scan(a.where); scan(a.data); scan(a.create);
+  return out;
+}
+
+function resolveContext(model: string | undefined, operation: string, args: unknown): ResolvedContext {
+  const explicit = tenantContext.getStore();
+  if (explicit) {
+    return { workspaceId: explicit.workspaceId ?? '', userId: explicit.userId ?? '', bypass: explicit.bypass === true };
+  }
+  // PushDevice upsert transfers ownership of an existing token row to the
+  // new user; binding userId=new owner would hide the old row and break
+  // the transfer (unique-token conflict). System lane, documented.
+  if (model === 'PushDevice' && operation === 'upsert') return BYPASS;
+  const ids = extractIds(args);
+  const needsBoth = model === 'AiConversation' || (model === 'Notification' && operation !== 'create' && operation !== 'createMany');
+  if ((ids.workspaceId || ids.userId) && (!needsBoth || (ids.workspaceId && ids.userId))) {
+    return { workspaceId: ids.workspaceId ?? '', userId: ids.userId ?? '', bypass: false };
+  }
+  return process.env.RLS_REQUIRE_CONTEXT === '1' ? DENY : BYPASS;
+}
+
+/**
  * PostgreSQL repository via Prisma (packages/database/prisma/schema.prisma).
  * Selected when DATABASE_URL is set. Every tenant-scoped read is filtered by
  * workspaceId; membership/RBAC checks happen in the service before this layer.
+ * RLS context binding: see TenantContext above.
  */
 export class PrismaStore implements Store {
   readonly kind = 'postgres-prisma';
-  private readonly db: PrismaClient;
+  private readonly base: PrismaClient;
+  private readonly db: ReturnType<PrismaStore['extendWithRls']>;
   constructor(databaseUrl?: string) {
-    this.db = new PrismaClient(databaseUrl ? { datasources: { db: { url: databaseUrl } } } : undefined);
+    this.base = new PrismaClient(databaseUrl ? { datasources: { db: { url: databaseUrl } } } : undefined);
+    this.db = this.extendWithRls(this.base);
   }
-  async disconnect() { await this.db.$disconnect(); }
+  async disconnect() { await this.base.$disconnect(); }
+
+  private extendWithRls(base: PrismaClient) {
+    return base.$extends({
+      query: {
+        $allModels: {
+          async $allOperations({ model, operation, args, query }) {
+            const ctx = resolveContext(model, operation, args);
+            const [, result] = await base.$transaction([
+              base.$executeRaw`SELECT set_config('app.workspace_id', ${ctx.workspaceId}, true), set_config('app.user_id', ${ctx.userId}, true), set_config('app.bypass_rls', ${ctx.bypass ? 'on' : 'off'}, true)`,
+              query(args),
+            ]);
+            return result;
+          },
+        },
+      },
+    });
+  }
+
+  /**
+   * Multi-statement unit of work on the UNEXTENDED client with the RLS
+   * settings bound once for the whole transaction. The per-operation
+   * extension must not be used inside an outer transaction: wrapping each
+   * operation in its own transaction would silently break atomicity
+   * (verified experimentally, see docs/phase9-rls.md).
+   */
+  private async inContext<T>(extracted: TenantContext, fn: (tx: PrismaClient) => Promise<T>): Promise<T> {
+    // An explicit extracted bypass (account deletion) is a trusted system
+    // unit of work; without it, RLS_REQUIRE_CONTEXT=1 would deny the tx.
+    const ctx = !tenantContext.getStore() && extracted.bypass ? BYPASS : resolveContext(undefined, 'transaction', {
+      data: { workspaceId: extracted.workspaceId, userId: extracted.userId },
+    });
+    // resolveContext() above already prefers an explicit ALS context; the
+    // extracted ids only apply when no ALS context is bound.
+    return this.base.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT set_config('app.workspace_id', ${ctx.workspaceId}, true), set_config('app.user_id', ${ctx.userId}, true), set_config('app.bypass_rls', ${ctx.bypass ? 'on' : 'off'}, true)`;
+      // tx is a transaction client; its model delegates match PrismaClient's.
+      return fn(tx as unknown as PrismaClient);
+    });
+  }
 
   async createUser(u: UserRecord) {
-    await this.db.user.create({ data: { id: u.id, email: u.email, name: u.name, passwordHash: u.passwordHash, createdAt: new Date(u.createdAt) } });
+    await this.db.user.create({ data: { id: u.id, email: u.email, name: u.name, passwordHash: u.passwordHash || null, emailVerifiedAt: u.emailVerifiedAt ? new Date(u.emailVerifiedAt) : null, createdAt: new Date(u.createdAt) } });
   }
-  private mapUser(u: { id: string; email: string; name: string; passwordHash: string | null; createdAt: Date }): UserRecord {
-    return { id: u.id, email: u.email, name: u.name, passwordHash: u.passwordHash ?? '', createdAt: iso(u.createdAt) };
+  private mapUser(u: { id: string; email: string; name: string; passwordHash: string | null; createdAt: Date; emailVerifiedAt: Date | null; failedLoginCount: number; lockoutLevel: number; lockedUntil: Date | null; totpSecretEnc: string | null; totpEnabledAt: Date | null; lastLoginAt: Date | null; deletedAt?: Date | null }): UserRecord {
+    return {
+      id: u.id, email: u.email, name: u.name, passwordHash: u.passwordHash ?? '', createdAt: iso(u.createdAt),
+      emailVerifiedAt: isoOrNull(u.emailVerifiedAt), failedLoginCount: u.failedLoginCount,
+      lockoutLevel: u.lockoutLevel, lockedUntil: isoOrNull(u.lockedUntil),
+      totpSecretEnc: u.totpSecretEnc, totpEnabledAt: isoOrNull(u.totpEnabledAt), lastLoginAt: isoOrNull(u.lastLoginAt),
+      deletedAt: isoOrNull(u.deletedAt ?? null),
+    };
+  }
+  async updateUser(u: UserRecord) {
+    await this.db.user.update({
+      where: { id: u.id },
+      data: {
+        email: u.email, name: u.name, passwordHash: u.passwordHash || null,
+        deletedAt: u.deletedAt ? new Date(u.deletedAt) : null,
+        emailVerifiedAt: u.emailVerifiedAt ? new Date(u.emailVerifiedAt) : null,
+        failedLoginCount: u.failedLoginCount ?? 0, lockoutLevel: u.lockoutLevel ?? 0,
+        lockedUntil: u.lockedUntil ? new Date(u.lockedUntil) : null,
+        totpSecretEnc: u.totpSecretEnc ?? null,
+        totpEnabledAt: u.totpEnabledAt ? new Date(u.totpEnabledAt) : null,
+        lastLoginAt: u.lastLoginAt ? new Date(u.lastLoginAt) : null,
+      },
+    });
+  }
+  // ---- Phase 9 auth tables
+  private mapAuthToken(t: { id: string; userId: string; purpose: string; tokenHash: string; expiresAt: Date; usedAt: Date | null; createdAt: Date }): AuthTokenRecord {
+    return { id: t.id, userId: t.userId, purpose: t.purpose as AuthTokenPurpose, tokenHash: t.tokenHash, expiresAt: iso(t.expiresAt), usedAt: isoOrNull(t.usedAt), createdAt: iso(t.createdAt) };
+  }
+  async createAuthToken(t: AuthTokenRecord) {
+    await this.db.authToken.create({ data: { id: t.id, userId: t.userId, purpose: t.purpose, tokenHash: t.tokenHash, expiresAt: new Date(t.expiresAt), usedAt: t.usedAt ? new Date(t.usedAt) : null, createdAt: new Date(t.createdAt) } });
+  }
+  async findAuthTokenByHash(tokenHash: string) {
+    const t = await this.db.authToken.findUnique({ where: { tokenHash } });
+    return t ? this.mapAuthToken(t) : undefined;
+  }
+  async updateAuthToken(t: AuthTokenRecord) {
+    await this.db.authToken.update({ where: { id: t.id }, data: { usedAt: t.usedAt ? new Date(t.usedAt) : null } });
+  }
+  async invalidateAuthTokens(userId: string, purpose: AuthTokenPurpose, at: string) {
+    const r = await this.db.authToken.updateMany({ where: { userId, purpose, usedAt: null }, data: { usedAt: new Date(at) } });
+    return r.count;
+  }
+  async createLoginEvent(e: LoginEventRecord) {
+    await this.db.loginEvent.create({ data: { id: e.id, userId: e.userId, email: e.email, success: e.success, reason: e.reason, ipAddress: e.ipAddress, userAgent: e.userAgent, suspicious: e.suspicious, createdAt: new Date(e.createdAt) } });
+  }
+  async listLoginEvents(userId: string, limit: number) {
+    const rows = await this.db.loginEvent.findMany({ where: { userId }, orderBy: { createdAt: 'desc' }, take: limit });
+    return rows.map((e) => ({ id: e.id, userId: e.userId, email: e.email, success: e.success, reason: e.reason, ipAddress: e.ipAddress, userAgent: e.userAgent, suspicious: e.suspicious, createdAt: iso(e.createdAt) }));
+  }
+  async replaceRecoveryCodes(userId: string, codes: RecoveryCodeRecord[]) {
+    await this.inContext({ userId }, async (tx) => {
+      await tx.recoveryCode.deleteMany({ where: { userId } });
+      for (const c of codes) {
+        await tx.recoveryCode.create({ data: { id: c.id, userId: c.userId, codeHash: c.codeHash, usedAt: null, createdAt: new Date(c.createdAt) } });
+      }
+    });
+  }
+  async listRecoveryCodes(userId: string) {
+    const rows = await this.db.recoveryCode.findMany({ where: { userId } });
+    return rows.map((c) => ({ id: c.id, userId: c.userId, codeHash: c.codeHash, usedAt: isoOrNull(c.usedAt), createdAt: iso(c.createdAt) }));
+  }
+  async updateRecoveryCode(c: RecoveryCodeRecord) {
+    await this.db.recoveryCode.update({ where: { id: c.id }, data: { usedAt: c.usedAt ? new Date(c.usedAt) : null } });
+  }
+  private mapOAuthAccount(a: { id: string; userId: string; provider: string; providerAccountId: string; email: string | null; createdAt: Date; updatedAt: Date }): OAuthAccountRecord {
+    return { id: a.id, userId: a.userId, provider: a.provider.toLowerCase() as OAuthProviderName, providerAccountId: a.providerAccountId, email: a.email, createdAt: iso(a.createdAt), updatedAt: iso(a.updatedAt) };
+  }
+  async findOAuthAccount(provider: OAuthProviderName, providerAccountId: string) {
+    const a = await this.db.oAuthAccount.findUnique({
+      where: { provider_providerAccountId: { provider: provider.toUpperCase() as 'GOOGLE' | 'GITHUB' | 'MICROSOFT', providerAccountId } },
+    });
+    return a ? this.mapOAuthAccount(a) : undefined;
+  }
+  async listOAuthAccounts(userId: string) {
+    const rows = await this.db.oAuthAccount.findMany({ where: { userId } });
+    return rows.map((a) => this.mapOAuthAccount(a));
+  }
+  async createOAuthAccount(a: OAuthAccountRecord) {
+    await this.db.oAuthAccount.create({ data: { id: a.id, userId: a.userId, provider: a.provider.toUpperCase() as 'GOOGLE' | 'GITHUB' | 'MICROSOFT', providerAccountId: a.providerAccountId, email: a.email, createdAt: new Date(a.createdAt), updatedAt: new Date(a.updatedAt) } });
+  }
+  async createAuthDelivery(d: AuthDeliveryRecord) {
+    await this.db.authDeliveryLog.create({ data: { id: d.id, userId: d.userId, purpose: d.purpose, channel: d.channel, status: d.status, createdAt: new Date(d.createdAt) } });
   }
   async findUserByEmail(email: string) {
     const u = await this.db.user.findUnique({ where: { email } });
@@ -41,10 +267,10 @@ export class PrismaStore implements Store {
     return u && !u.deletedAt ? this.mapUser(u) : undefined;
   }
   async createWorkspace(w: WorkspaceRecord, owner: MemberRecord) {
-    await this.db.$transaction([
-      this.db.workspace.create({ data: { id: w.id, name: w.name, slug: w.slug, ownerId: w.ownerId, createdAt: new Date(w.createdAt) } }),
-      this.db.workspaceMember.create({ data: { workspaceId: owner.workspaceId, userId: owner.userId, role: roleToDb(owner.role) } }),
-    ]);
+    await this.inContext({ workspaceId: w.id, userId: owner.userId }, async (tx) => {
+      await tx.workspace.create({ data: { id: w.id, name: w.name, slug: w.slug, ownerId: w.ownerId, createdAt: new Date(w.createdAt) } });
+      await tx.workspaceMember.create({ data: { workspaceId: owner.workspaceId, userId: owner.userId, role: roleToDb(owner.role) } });
+    });
   }
   private mapWorkspace(w: { id: string; name: string; slug: string; ownerId: string; createdAt: Date }): WorkspaceRecord {
     return { id: w.id, name: w.name, slug: w.slug, ownerId: w.ownerId, createdAt: iso(w.createdAt) };
@@ -112,14 +338,32 @@ export class PrismaStore implements Store {
   }
   async deleteTask(id: string) { await this.db.task.delete({ where: { id } }); }
   async createSession(s: SessionRecord) {
-    await this.db.session.create({ data: { id: s.id, userId: s.userId, tokenHash: s.tokenHash, familyId: s.familyId, replacedById: s.replacedById, rotatedAt: s.rotatedAt ? new Date(s.rotatedAt) : null, revokedAt: s.revokedAt ? new Date(s.revokedAt) : null, expiresAt: new Date(s.expiresAt), createdAt: new Date(s.createdAt) } });
+    await this.db.session.create({ data: { id: s.id, userId: s.userId, tokenHash: s.tokenHash, familyId: s.familyId, replacedById: s.replacedById, rotatedAt: s.rotatedAt ? new Date(s.rotatedAt) : null, revokedAt: s.revokedAt ? new Date(s.revokedAt) : null, userAgent: s.userAgent ?? null, ipAddress: s.ipAddress ?? null, lastUsedAt: s.lastUsedAt ? new Date(s.lastUsedAt) : null, expiresAt: new Date(s.expiresAt), createdAt: new Date(s.createdAt) } });
+  }
+  private mapSession(s: { id: string; userId: string; tokenHash: string; familyId: string; replacedById: string | null; rotatedAt: Date | null; revokedAt: Date | null; userAgent: string | null; ipAddress: string | null; lastUsedAt: Date | null; expiresAt: Date; createdAt: Date }): SessionRecord {
+    return { id: s.id, userId: s.userId, tokenHash: s.tokenHash, familyId: s.familyId, replacedById: s.replacedById, rotatedAt: isoOrNull(s.rotatedAt), revokedAt: isoOrNull(s.revokedAt), userAgent: s.userAgent, ipAddress: s.ipAddress, lastUsedAt: isoOrNull(s.lastUsedAt), expiresAt: iso(s.expiresAt), createdAt: iso(s.createdAt) };
   }
   async findSessionByTokenHash(tokenHash: string) {
     const s = await this.db.session.findUnique({ where: { tokenHash } });
-    return s ? { id: s.id, userId: s.userId, tokenHash: s.tokenHash, familyId: s.familyId, replacedById: s.replacedById, rotatedAt: isoOrNull(s.rotatedAt), revokedAt: isoOrNull(s.revokedAt), expiresAt: iso(s.expiresAt), createdAt: iso(s.createdAt) } : undefined;
+    return s ? this.mapSession(s) : undefined;
   }
   async updateSession(s: SessionRecord) {
-    await this.db.session.update({ where: { id: s.id }, data: { replacedById: s.replacedById, rotatedAt: s.rotatedAt ? new Date(s.rotatedAt) : null, revokedAt: s.revokedAt ? new Date(s.revokedAt) : null } });
+    await this.db.session.update({ where: { id: s.id }, data: { replacedById: s.replacedById, rotatedAt: s.rotatedAt ? new Date(s.rotatedAt) : null, revokedAt: s.revokedAt ? new Date(s.revokedAt) : null, lastUsedAt: s.lastUsedAt ? new Date(s.lastUsedAt) : null } });
+  }
+  async listSessions(userId: string) {
+    const rows = await this.db.session.findMany({ where: { userId }, orderBy: { createdAt: 'desc' }, take: 200 });
+    return rows.map((s) => this.mapSession(s));
+  }
+  async findSessionById(id: string) {
+    const s = await this.db.session.findUnique({ where: { id } });
+    return s ? this.mapSession(s) : undefined;
+  }
+  async revokeOtherSessions(userId: string, keepFamilyId: string, at: string) {
+    const r = await this.db.session.updateMany({
+      where: { userId, familyId: { not: keepFamilyId }, revokedAt: null, rotatedAt: null },
+      data: { revokedAt: new Date(at) },
+    });
+    return r.count;
   }
   async revokeSessionFamily(familyId: string, at: string) {
     const r = await this.db.session.updateMany({ where: { familyId, revokedAt: null }, data: { revokedAt: new Date(at) } });
@@ -552,13 +796,15 @@ export class PrismaStore implements Store {
       filePath: f.filePath, line: f.line, createdAt: new Date(f.createdAt) };
   }
   async createSecurityScan(scan: SecurityScan, findings: SecurityFinding[]) {
-    await this.db.$transaction([
-      this.db.securityScan.create({ data: { id: scan.id, workspaceId: scan.workspaceId, repositoryId: scan.repositoryId,
+    await this.inContext({ workspaceId: scan.workspaceId }, async (tx) => {
+      await tx.securityScan.create({ data: { id: scan.id, workspaceId: scan.workspaceId, repositoryId: scan.repositoryId,
         scanType: scan.scanType, source: scan.source, status: scan.status === 'failed' ? 'FAILED' : 'COMPLETED',
         summary: scan.summary as object, startedAt: new Date(scan.createdAt),
-        completedAt: scan.completedAt ? new Date(scan.completedAt) : null, createdAt: new Date(scan.createdAt) } }),
-      ...findings.map((f) => this.db.vulnerability.create({ data: this.findingData(f) })),
-    ]);
+        completedAt: scan.completedAt ? new Date(scan.completedAt) : null, createdAt: new Date(scan.createdAt) } });
+      for (const f of findings) {
+        await tx.vulnerability.create({ data: this.findingData(f) });
+      }
+    });
   }
   async findSecurityScan(id: string) {
     const x = await this.db.securityScan.findUnique({ where: { id } });
@@ -885,5 +1131,94 @@ export class PrismaStore implements Store {
       orderBy: { createdAt: 'desc' }, take: limit,
     });
     return rows.map((a) => ({ id: a.id, workspaceId: a.workspaceId, actorId: a.actorId, action: a.action, entityType: a.entityType, entityId: a.entityId, metadata: (a.metadata ?? {}) as Record<string, unknown>, createdAt: iso(a.createdAt) }));
+  }
+
+  /**
+   * Phase 9 account deletion, one transaction. The service calls this under
+   * runWithSystemContext (after password/MFA + sole-owner policy check):
+   * deletion spans every workspace the user belongs to plus personal
+   * tables, so no single tenant context can authorize it. Sole-member
+   * workspaces are hard-deleted (tenant tables cascade; AuditLog keeps its
+   * rows with workspaceId SetNull). The user row becomes a pseudonymized
+   * tombstone instead of a hard delete: Task.createdById / Workspace.ownerId
+   * are onDelete: Restrict and shared-workspace billing/audit history must
+   * keep a stable actor reference.
+   */
+  async deleteAccount(userId: string, plan: DeleteAccountPlan): Promise<DeleteAccountResult> {
+    return this.inContext({ bypass: true }, async (tx) => {
+      const revokedSessions = await tx.session.count({ where: { userId, revokedAt: null } });
+      const deletedDevices = await tx.pushDevice.count({ where: { userId } });
+      // Personal credentials / devices / history: erased outright.
+      await tx.session.deleteMany({ where: { userId } });
+      await tx.pushDevice.deleteMany({ where: { userId } });
+      await tx.authToken.deleteMany({ where: { userId } });
+      await tx.recoveryCode.deleteMany({ where: { userId } });
+      await tx.oAuthAccount.deleteMany({ where: { userId } });
+      await tx.webAuthnCredential.deleteMany({ where: { userId } });
+      await tx.webAuthnChallenge.deleteMany({ where: { userId } });
+      await tx.loginEvent.deleteMany({ where: { OR: [{ userId }, { email: plan.originalEmail }] } });
+      await tx.authDeliveryLog.deleteMany({ where: { userId } });
+      await tx.notification.deleteMany({ where: { userId } });
+      await tx.aiConversation.deleteMany({ where: { userId } }); // messages cascade
+      await tx.invitation.deleteMany({ where: { OR: [{ invitedById: userId }, { email: plan.originalEmail }] } });
+      await tx.teamMember.deleteMany({ where: { userId } });
+      await tx.projectMember.deleteMany({ where: { userId } });
+      await tx.channelMember.deleteMany({ where: { userId } });
+      await tx.messageReaction.deleteMany({ where: { userId } });
+      await tx.supportTicket.deleteMany({ where: { requesterId: userId } });
+      await tx.supportTicket.updateMany({ where: { assigneeId: userId }, data: { assigneeId: null } });
+      // Shared-workspace traces: unassign, pseudonymize display names.
+      await tx.task.updateMany({ where: { assigneeId: userId }, data: { assigneeId: null } });
+      await tx.message.updateMany({ where: { authorId: userId }, data: { authorName: 'Deleted user' } });
+      await tx.aiUsageLog.updateMany({ where: { userId }, data: { userId: null } });
+      await tx.lead.updateMany({ where: { ownerId: userId }, data: { ownerId: null } });
+      await tx.opportunity.updateMany({ where: { ownerId: userId }, data: { ownerId: null } });
+      // Sole-member workspaces deleted with the account (cascade).
+      for (const wsId of plan.soleWorkspaceIds) {
+        await tx.workspace.deleteMany({ where: { id: wsId } });
+      }
+      let transferredWorkspaces = 0;
+      for (const tr of plan.ownershipTransfers) {
+        const r = await tx.workspace.updateMany({
+          where: { id: tr.workspaceId, ownerId: userId }, data: { ownerId: tr.newOwnerId },
+        });
+        transferredWorkspaces += r.count;
+      }
+      const removed = await tx.workspaceMember.deleteMany({ where: { userId } });
+      // Audit log retained; scrub the real email out of metadata.
+      const auditRows = await tx.auditLog.findMany({
+        where: { actorId: userId }, select: { id: true, metadata: true },
+      });
+      const scrub = (v: unknown): unknown => {
+        if (typeof v === 'string') return v.split(plan.originalEmail).join(plan.anonymizedEmail);
+        if (Array.isArray(v)) return v.map(scrub);
+        if (v && typeof v === 'object') {
+          return Object.fromEntries(Object.entries(v as Record<string, unknown>).map(([k, x]) => [k, scrub(x)]));
+        }
+        return v;
+      };
+      for (const row of auditRows) {
+        const metadata = scrub(row.metadata ?? {}) as Record<string, unknown>;
+        if (JSON.stringify(metadata) !== JSON.stringify(row.metadata ?? {})) {
+          await tx.auditLog.update({ where: { id: row.id }, data: { metadata: metadata as object } });
+        }
+      }
+      // Tombstone: identity erased, email freed, login impossible.
+      await tx.user.update({
+        where: { id: userId },
+        data: {
+          email: plan.anonymizedEmail, name: 'Deleted user', passwordHash: null,
+          avatarUrl: null, emailVerifiedAt: null, failedLoginCount: 0,
+          lockoutLevel: 0, lockedUntil: null, totpSecretEnc: null,
+          totpEnabledAt: null, lastLoginAt: null, isActive: false,
+          deletedAt: new Date(plan.at),
+        },
+      });
+      return {
+        deletedWorkspaces: plan.soleWorkspaceIds.length,
+        removedMemberships: removed.count,
+        transferredWorkspaces, revokedSessions, deletedDevices,
+      };
+    });
   }
 }

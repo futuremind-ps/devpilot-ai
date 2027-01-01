@@ -33,6 +33,10 @@ const ar = {
   pushRegistered: 'تم تسجيل الجهاز', pushDenied: 'رُفض إذن الإشعارات',
   version: 'الإصدار', selectProject: 'اختر مشروعاً', allProjects: 'كل المشاريع',
   conflict: 'تعارض تعديل — أُعيد التحميل، حاول مجدداً', due: 'الاستحقاق',
+  deleteAccount: 'حذف الحساب نهائياً',
+  deleteAccountWarning: 'لا يمكن التراجع: تُحذف مساحاتك وحيدة العضو بكل بياناتها، وتُزال عضويتك من المساحات المشتركة، وتُلغى كل الجلسات والأجهزة. إن كنت المالك الوحيد لمساحة فيها أعضاء آخرون فسيُرفض الحذف حتى تنقل الملكية.',
+  deleteAccountPassword: 'كلمة المرور للتأكيد', deleteAccountMfa: 'رمز MFA (إن كان مفعّلاً)',
+  deleteAccountConfirm: 'حذف حسابي نهائياً',
 } as const;
 export type TKey = keyof typeof ar;
 const en: Record<TKey, string> = {
@@ -66,6 +70,10 @@ const en: Record<TKey, string> = {
   pushRegistered: 'Device registered', pushDenied: 'Notification permission denied',
   version: 'Version', selectProject: 'Select a project', allProjects: 'All projects',
   conflict: 'Edit conflict — reloaded, try again', due: 'Due',
+  deleteAccount: 'Permanently delete account',
+  deleteAccountWarning: 'This cannot be undone: workspaces where you are the only member are deleted with all their data, your shared-workspace memberships are removed, and all sessions and devices are revoked. If you are the sole owner of a workspace with other members, deletion is refused until you transfer ownership.',
+  deleteAccountPassword: 'Password to confirm', deleteAccountMfa: 'MFA code (if enabled)',
+  deleteAccountConfirm: 'Permanently delete my account',
 };
 export const dict: Record<Lang, Record<TKey, string>> = { ar, en };
 export const t = (lang: Lang, key: TKey): string => dict[lang][key] ?? dict.en[key] ?? key;
