@@ -44,7 +44,7 @@ services:
     # pgvector-enabled Postgres, same pin as local dev compose.
     # Upgrade deliberately (major upgrades need a dump/restore
     # or pg_upgrade plan — never just bump this tag on live data).
-    image: pgvector/pgvector:0.8.0-pg16
+    image: pgvector/pgvector:1.0.0-pg16
     restart: unless-stopped
     logging:
       driver: json-file
