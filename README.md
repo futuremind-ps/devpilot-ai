@@ -4,9 +4,21 @@
 
 DevPilot AI is an AI-powered, multi-tenant SaaS platform for project and task management, AI code review, knowledge bases, monitoring, CRM, and automation — Arabic-first with full English support.
 
-> **Status:** Phase 0 (foundations) complete; Phase 1/2 in progress. The API currently runs on an in-memory repository behind interfaces for dev/test only. PostgreSQL + Prisma is the production target. Not deployed, not production-ready. See [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md).
+> **Status:** Engineering Complete — External Integration & Deployment Validation Pending. Phases 0–10 are on `main`; GitHub Actions CI is green 9/9 including integration on real PostgreSQL/pgvector + Redis and container builds with Trivy. 78 of 123 audited requirements are implemented and verified; the rest need external accounts/keys or a staging environment. Not deployed, not production-ready. See [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md) and [REQUIREMENTS_AUDIT_FINAL.md](REQUIREMENTS_AUDIT_FINAL.md).
 >
 > **License:** Commercial, proprietary — licensing terms pending. No open-source license is granted. All rights reserved by FutureMind Technologies.
+
+## Screenshots
+
+Real screenshots from the locally running system (Arabic/English, dark identity) — full set of 73 in [screenshots/](screenshots/).
+
+| Dashboard (Arabic) | Kanban (English) |
+|---|---|
+| ![Dashboard Arabic](screenshots/web/dashboard-ar-dark.png) | ![Kanban English](screenshots/web/kanban-en-dark.png) |
+
+| AI (Arabic) | Landing (Arabic) |
+|---|---|
+| ![AI Arabic](screenshots/web/ai-ar-dark.png) | ![Landing Arabic](screenshots/web/landing-ar-dark.png) |
 
 ## Stack
 
@@ -14,9 +26,11 @@ DevPilot AI is an AI-powered, multi-tenant SaaS platform for project and task ma
 |---|---|
 | Web | Next.js (App Router), TypeScript, CSS design tokens (Tailwind/shadcn planned) |
 | API | NestJS, TypeScript, REST under `/api/v1` |
-| Database | PostgreSQL + Prisma (`packages/database`), pgvector planned |
-| Cache / queue | Redis (planned, in `docker-compose.yml`) |
-| Object storage | MinIO / S3-compatible (planned) |
+| Database | PostgreSQL + Prisma (`packages/database`) + pgvector (verified in CI) |
+| Cache / queue | Redis — cache, rate-limit, queues (verified in CI) |
+| Object storage | S3-compatible (MinIO/R2) + local driver |
+| Mobile | Expo / React Native (`apps/mobile`) |
+| CI | GitHub Actions — build/test, integration, SAST, container + Trivy |
 | Auth | JWT HS256 (15m) + rotating refresh tokens, argon2id password hashing |
 | Fonts | Inter (Latin), IBM Plex Sans Arabic (Arabic) |
 | Identity | `#7025D9` `#852CF5` `#101B3D` `#0B0F19` `#111827` `#B98AFF` |
@@ -24,11 +38,13 @@ DevPilot AI is an AI-powered, multi-tenant SaaS platform for project and task ma
 ## Repository layout
 
 ```
-apps/web            Next.js — landing, login, register, dashboard
+apps/web            Next.js — landing, login, register, dashboard, admin
 apps/api            NestJS — REST API (/api/v1)
+apps/mobile         Expo / React Native — iOS + Android
 packages/shared     Shared types/constants (owned by coordinator)
 packages/database   Prisma schema for PostgreSQL (production model)
 docs/adr            Architecture decision records
+screenshots/        73 real screenshots from the running system (web/admin/expo-web)
 ```
 
 ## Quick start (dev)
@@ -45,7 +61,7 @@ npm test          # API test suite (auth, RBAC, tenant isolation, CRUD)
 
 The API serves `GET /api/v1/health`. The web app talks to the API via `NEXT_PUBLIC_API_URL` (see `.env.example`).
 
-Optional local infrastructure (Postgres+pgvector, Redis, MinIO) is defined in `docker-compose.yml` for when Docker is available; the current dev/test API does not require it.
+Optional local infrastructure (Postgres+pgvector, Redis, MinIO) is defined in `docker-compose.yml` for when Docker is available; with `DATABASE_URL` set the API runs on PostgreSQL/Prisma (in-memory is dev/test only).
 
 ## Documentation
 

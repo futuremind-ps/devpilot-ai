@@ -12,7 +12,7 @@
 
 ## الحساب التجريبي المحلي
 - البريد: demo@futuremind.ps
-- كلمة المرور: DemoPilot!2027
+- كلمة المرور: local demo credentials are set at run time and are not published (بيانات الدخول المحلية تُضبط عند التشغيل ولا تُنشر).
 - الدور: مالك مساحة FutureMind Demo + Platform Admin محلياً (PLATFORM_ADMIN_EMAILS)
 - البيانات: 3 مشاريع، 8 مهام، Sprint، Milestone، عميل CRM + Lead، فاتورة INV-2027-0001، قناة #general برسالتين، Monitor، مستند معرفة، فحص أمني.
 
