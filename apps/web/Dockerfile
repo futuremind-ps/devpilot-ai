@@ -64,6 +64,16 @@ RUN npm prune --omit=dev
 FROM node:${NODE_VERSION}-bookworm-slim AS runtime
 WORKDIR /app
 
+# apt-get upgrade pulls Debian security fixes newer than the base
+# image snapshot (Trivy CRITICAL gate in CI). npm/corepack are not
+# needed at runtime (`next start` runs directly) and are removed.
+RUN apt-get update \
+ && apt-get upgrade -y \
+ && rm -rf /var/lib/apt/lists/* \
+            /usr/local/lib/node_modules/npm \
+            /usr/local/lib/node_modules/corepack \
+            /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack
+
 ENV NODE_ENV=production \
     NEXT_TELEMETRY_DISABLED=1 \
     PORT=3000 \

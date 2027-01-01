@@ -65,9 +65,16 @@ FROM node:${NODE_VERSION}-bookworm-slim AS runtime
 WORKDIR /app
 
 # Prisma query engine needs OpenSSL + CA certificates at runtime.
+# apt-get upgrade pulls Debian security fixes newer than the base
+# image snapshot (Trivy CRITICAL gate in CI). npm/corepack are not
+# needed at runtime and are removed to shrink the attack surface.
 RUN apt-get update \
+ && apt-get upgrade -y \
  && apt-get install -y --no-install-recommends openssl ca-certificates \
- && rm -rf /var/lib/apt/lists/*
+ && rm -rf /var/lib/apt/lists/* \
+            /usr/local/lib/node_modules/npm \
+            /usr/local/lib/node_modules/corepack \
+            /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack
 
 ENV NODE_ENV=production \
     API_PORT=4000

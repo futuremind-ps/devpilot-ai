@@ -18,11 +18,8 @@
 
 name: devpilot-ai-prod
 
-x-logging: &default-logging
-  driver: json-file
-  options:
-    max-size: "10m"
-    max-file: "3"
+# Logging options are inlined per service (no YAML anchors): the CI
+# YAML gate uses Ruby Psych, which rejects aliases by default.
 
 services:
   # ------------------------------------------------------------------
@@ -34,7 +31,11 @@ services:
     # (embeddings are Json); the image keeps the option open.
     image: pgvector/pgvector:pg16
     restart: unless-stopped
-    logging: *default-logging
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     environment:
       POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB in .env.production}
       POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER in .env.production}
@@ -59,7 +60,11 @@ services:
     # not an infrastructure change. Password-protected, internal only.
     image: redis:7-alpine
     restart: unless-stopped
-    logging: *default-logging
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     command:
       - redis-server
       - --appendonly
@@ -86,7 +91,11 @@ services:
       dockerfile: apps/api/Dockerfile
     image: devpilot-api:latest
     restart: unless-stopped
-    logging: *default-logging
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     # Optional integration keys (GitHub/GitLab/Stripe/AI base URLs...)
     # come from the host env file; required values are re-declared
     # below with :? so a missing secret fails fast at `compose up`.
@@ -143,7 +152,11 @@ services:
         NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:?set NEXT_PUBLIC_API_URL in .env.production}
     image: devpilot-web:latest
     restart: unless-stopped
-    logging: *default-logging
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     environment:
       NODE_ENV: production
       PORT: "3000"
@@ -167,7 +180,11 @@ services:
   nginx:
     image: nginx:1.27-alpine
     restart: unless-stopped
-    logging: *default-logging
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     depends_on:
       - web
       - api
