@@ -41,3 +41,15 @@ RLS_REQUIRE_CONTEXT=1 on real DB), Redis/BullMQ decision,
 real pg_dump rehearsal, k6/axe/Lighthouse on staging,
 Sentry/alerting, pen-test, legal terms. See
 PRODUCTION_READINESS_FINAL.md and DEPLOYMENT_CHECKLIST.md.
+
+## Post-close: push + CI (2027-01-01)
+
+Phase 9 pushed to GitHub `main` (`daefb97`, 229 files). CI #2:
+6/8 green; Lint YAML (Psych vs compose anchors) and Trivy CRITICAL
+(API image) failed and were fixed in `7b3c531` (inlined logging,
+apt-get upgrade + npm/corepack removed from runtime images).
+CI #3: **8/8 success** incl. first real Docker builds of both
+images and Integration on real Postgres+Redis services.
+https://github.com/futuremind-ps/devpilot-ai/actions/runs/53112983471
+Remaining: deploy-staging.yml not pushable via connector (no
+workflows permission); staging deploy + live integrations pending.

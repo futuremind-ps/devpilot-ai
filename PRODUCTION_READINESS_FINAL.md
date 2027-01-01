@@ -140,3 +140,18 @@ load 0 errors / 24,000 requests (in-memory regression smoke).
 |---|---|---|---|
 | Owner (Darj / FutureMind.ps) | | | |
 | Engineering | | | |
+
+
+## Update 2027-01-01 — CI verified green
+
+Phase 9 is pushed to `main` and CI run #3 passed **8/8 jobs**
+(Secret scan, Lint, Build & test Node 22/24, Mobile, Integration on
+real Postgres+Redis, SAST, Container build + Trivy CRITICAL gate on
+both images):
+https://github.com/futuremind-ps/devpilot-ai/actions/runs/53112983471
+Docker images have now been built (in CI). Still pending: staging
+deployment + smoke, live external integrations with real credentials,
+RLS production wiring, backup/restore rehearsal, pen-test, legal.
+Verdict remains **Staging Ready / Integration Pending**, not
+Production Ready. `.github/workflows/deploy-staging.yml` could not be
+pushed through the connector (no workflows permission).

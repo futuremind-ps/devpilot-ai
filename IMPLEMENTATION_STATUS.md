@@ -100,3 +100,32 @@ Legend: ✅ complete & verified · 🚧 in progress · ⏳ not started · ⛔ bl
 
 - Hosted/production Postgres (incl. enabling `devpilot_app` LOGIN + `RLS_REQUIRE_CONTEXT=1` there), backups: need owner-approved infrastructure.
 - Decisions pending owner: commercial license terms; payment/AI providers and keys; GitHub repo creation/push; any deployment; email provider for invitation/verification mail.
+
+## Phase 9 pushed + CI green (2027-01-01)
+
+Owner approved the push. 229 text files pushed to `main` at
+`daefb97` (secret scan clean before push). CI run #2
+(https://github.com/futuremind-ps/devpilot-ai/actions/runs/53112456785):
+6/8 jobs green — Secret scan, Build & test (Node 22 + 24), Mobile,
+Integration (real Postgres + Redis services, migrations from scratch,
+API smoke), SAST. Two failures, both fixed without weakening gates:
+Lint YAML step (Ruby Psych rejects YAML anchors in
+docker-compose.prod.yml → logging options inlined) and Trivy CRITICAL
+gate on the API image (runtime stage now `apt-get upgrade` and drops
+npm/corepack; same for web). Fix commit `7b3c531`.
+
+CI run #3 (https://github.com/futuremind-ps/devpilot-ai/actions/runs/53112983471):
+**8/8 jobs success** — Secret scan, Lint & syntax, Build & test
+(Node 22), Build & test (Node 24), Mobile typecheck & test,
+Integration (Postgres + Redis), SAST (Semgrep, report-only),
+Container build & scan (both Dockerfiles built for the first time;
+Trivy CRITICAL-fixable gate passed on both images).
+
+Not pushed: `.github/workflows/deploy-staging.yml` — the connector
+lacks `workflows` permission (403); ci.yml on GitHub is already
+byte-identical to the local Phase 9 version. Mobile icon/splash PNGs
+remain unpushed (binary, snapshot route is text-only).
+
+Verdict unchanged: **Staging Ready / Integration Pending** — CI and
+Docker builds are now verified, but nothing is deployed and no live
+external integration has been verified with real credentials.
