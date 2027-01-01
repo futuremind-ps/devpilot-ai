@@ -501,6 +501,7 @@ jobs:
           --health-interval 5s --health-timeout 3s --health-retries 10
     env:
       DATABASE_URL: postgresql://ci:ci_dummy_password@localhost:5432/devpilot_ci10?schema=public
+      PHASE10_PGVECTOR_URL: postgresql://ci:ci_dummy_password@localhost:5432/devpilot_ci10?schema=public
       REDIS_URL: redis://localhost:6379
       JWT_SECRET: ci-dummy-jwt-secret-not-for-production-0123456789
     steps:
