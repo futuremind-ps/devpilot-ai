@@ -1,0 +1,38 @@
+# DevPilot AI — Docker build context exclusions (context = repo root).
+# Keeps images small and, critically, keeps secrets and local state out
+# of every image layer.
+
+# VCS / CI / editor
+.git
+.github
+.vscode
+.idea
+
+# Dependencies and build output — rebuilt inside the image.
+node_modules
+**/node_modules
+.next
+**/.next
+dist
+**/dist
+coverage
+.turbo
+*.tsbuildinfo
+
+# Environment files: NEVER bake secrets into an image.
+# (.env.example is documentation only and is not needed at build time.)
+.env
+.env.*
+!.env.example
+
+# Mobile app: not part of the api/web images. It also has its own
+# lockfile and is not in the root package-lock.json, so excluding it
+# keeps the root `npm ci` in the Dockerfiles in sync (see
+# infrastructure/README.md).
+apps/mobile
+
+# Local data, backups, logs
+backups
+*.dump
+*.dump.sha256
+*.log
