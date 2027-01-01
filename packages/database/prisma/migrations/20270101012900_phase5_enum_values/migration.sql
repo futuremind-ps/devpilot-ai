@@ -1,0 +1,4 @@
+ALTER TYPE "MonitorStatus" ADD VALUE 'UNKNOWN';
+ALTER TYPE "NotificationType" ADD VALUE 'SECURITY_ALERT';
+ALTER TYPE "VulnerabilityStatus" ADD VALUE 'ACKNOWLEDGED';
+ALTER TYPE "VulnerabilityStatus" ADD VALUE 'RESOLVED';
