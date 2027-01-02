@@ -187,3 +187,26 @@ The conditional pgvector Prisma test no longer skips — it ran against
 the real pgvector service container. REQUIREMENTS_AUDIT_FINAL.md updated:
 pgvector and Redis cache/queues now Implemented and Verified
 (Verified 78 / Not Verified 22 of 123).
+
+## Dependabot Actions + Docker groups (2027-01-01 evening)
+Owner approved merging the Actions (#1 setup-node, #2 upload-artifact,
+#4 checkout, all v4->v7) and Docker/Compose (#3 nginx 1.31, #5
+pgvector 1.0.0-pg16, #6 redis 8.12.2-alpine) Dependabot groups.
+Docker images applied manually to docker-compose.yml +
+docker-compose.prod.yml and pushed (`61d835d`); Dependabot then
+auto-closed #3/#5/#6 as superseded. CI run #37 on that commit
+completed with only report-only annotations. PR #2 was rebased by
+Dependabot onto current main and squash-merged (`681b8f9`); CI run
+#39 completed likewise. PRs #1 and #4 still pending merge at time of
+writing (approval cards for the merge calls timed out); local ci.yml
+already carries checkout/setup-node/upload-artifact v7 plus the new
+pgvector/redis service images, to be uploaded via browser if the PR
+merges do not land. Remaining Dependabot PRs (NestJS 12 trio, Prisma
+7, TypeScript mobile, @types/node) intentionally not merged.
+
+Update (run #40): ci.yml with Actions v7 + pgvector 1.0.0/redis 8.12.2
+service images landed on main (`93a6aa1`); CI run #40 green 9/9
+(A11y manual job skipped as designed). Dependabot auto-closed PRs
+#1 and #4 as superseded. Actions + Docker Dependabot groups done;
+remaining PRs (NestJS 12 trio, Prisma 7, TypeScript mobile,
+@types/node) intentionally deferred.
