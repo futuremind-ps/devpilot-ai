@@ -1,7 +1,7 @@
 {
   "dependencies": {
     "@devpilot/shared": "*",
-    "@nestjs/common": "^11.0.0",
+    "@nestjs/common": "^12.7.6",
     "@nestjs/core": "^11.0.0",
     "@nestjs/platform-express": "^11.0.0",
     "@node-rs/argon2": "^2.2.2",
